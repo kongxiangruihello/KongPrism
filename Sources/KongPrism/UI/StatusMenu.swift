@@ -96,8 +96,8 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         case .stopped: header = "○ 未连接"
         case .failed(let message): header = "⚠︎ \(message)"
         }
-        let headerItem = NSMenuItem(title: header + (controller.settings.tunMode && status.isRunning ? " · 增强模式" : ""), action: nil, keyEquivalent: "")
-        headerItem.isEnabled = false
+        let headerItem = action(header + (controller.settings.tunMode && status.isRunning ? " · 增强模式" : "") + "  ›  概览", #selector(showOverview), key: "")
+        headerItem.toolTip = "打开连接概览"
         if case .failed = status { headerItem.attributedTitle = wrapped(header) }
         menu.addItem(headerItem)
         if status.isRunning, let exit = controller.exitInfo {
@@ -432,7 +432,8 @@ final class StatusMenu: NSObject, NSMenuDelegate {
     @objc private func showNodes() { openSettings?(.nodes) }
     @objc private func showConnections() { openConnections?() }
     @objc private func reapplyProxy() { controller.reapplySystemProxy() }
-    @objc private func showSettings() { openSettings?(.general) }
+    @objc private func showOverview() { openSettings?(.overview) }
+    @objc private func showSettings() { openSettings?(.overview) }
     @objc private func showUpdates() { openSettings?(.updates) }
     @objc private func quit() { NSApp.terminate(nil) }
 }

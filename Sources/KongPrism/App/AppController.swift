@@ -52,7 +52,10 @@ final class AppController: ObservableObject {
     @Published private(set) var networkCurrent: NetworkFingerprint?
     /// "已按网络“家里”切到直连模式"
     @Published private(set) var networkNotice: String?
+    @Published private(set) var networkAvailable: Bool?
+    @Published private(set) var networkLink: String?
     private let networkWatcher = NetworkWatcher()
+    private var checkingSelection = false
     private var appliedNetworkRule: NetworkRule?
     private var modeBeforeNetworkRule: String?
     private var stoppedByNetworkRule = false
@@ -102,7 +105,7 @@ final class AppController: ObservableObject {
     private let traffic = TrafficMonitor()
 
     let core = CoreManager()
-    private var restartAttempts = 0
+    private var restartBudget = RestartBudget()
     private var scheduler: Scheduler?
 
     private init() {
@@ -205,6 +208,12 @@ final class AppController: ObservableObject {
                 self.reloadIfRunning()
             }
         }
+        networkWatcher.onPath = { [weak self] available, link in
+            guard let self else { return }
+            if self.networkAvailable != available { self.networkAvailable = available }
+            if self.networkLink != link { self.networkLink = link }
+            if !available { self.networkRecovery?.cancel() }
+        }
         networkWatcher.onChange = { [weak self] fingerprint in self?.networkChanged(fingerprint) }
         networkWatcher.start()
 
@@ -249,6 +258,7 @@ final class AppController: ObservableObject {
     }
 
     func shutdown() {
+        networkRecovery?.cancel()
         sampleTrafficBlocking()
         if SystemProxy.hasBackup {
             do { try SystemProxy.restore(port: settings.mixedPort) }
@@ -262,12 +272,16 @@ final class AppController: ObservableObject {
 
     private func didWake() {
         // sing-box follows network changes itself; only repair a core that died while asleep.
-        if settings.wasConnected, !stoppedByNetworkRule, !core.isRunning, status != .starting { connect() }
+        if status.isRunning { verifyCoreAlive() }
+        else if settings.wasConnected, !stoppedByNetworkRule, !core.isRunning, status == .stopped { connect() }
         exitFetchedAt = nil
         pullFromICloud()
-        Task {
-            try? await Task.sleep(nanoseconds: 5_000_000_000)
+        networkRecovery?.cancel()
+        networkRecovery = Task {
+            do { try await Task.sleep(nanoseconds: 5_000_000_000) } catch { return }
+            guard status.isRunning, networkAvailable != false else { return }
             await recoverConnections(reason: "唤醒")
+            guard !Task.isCancelled else { return }
             await checkSelectedNode()
         }
     }
@@ -294,7 +308,7 @@ final class AppController: ObservableObject {
         snapshotRead.invalidate()
         trafficRead.invalidate()
         status = .starting
-        if delay == 0 { restartAttempts = 0 }
+        if delay == 0 && !reloading { restartBudget = RestartBudget() }
         lifecycle.replace { [self] in
             if delay > 0 {
                 do { try await Task.sleep(nanoseconds: delay) } catch { return }
@@ -424,6 +438,7 @@ final class AppController: ObservableObject {
 
     func disconnect(keepWasConnected: Bool = false) {
         guard !lifecycle.isClosing else { return }
+        networkRecovery?.cancel()
         reloadTask?.cancel()
         if !keepWasConnected {
             settings.wasConnected = false
@@ -508,13 +523,12 @@ final class AppController: ObservableObject {
 
     private func coreExited(_ code: Int32) {
         guard status.isRunning, !core.isRunning, !lifecycle.isClosing else { return }
-        restartAttempts += 1
-        if restartAttempts <= 3 {
-            AppLog.write("第 \(restartAttempts) 次自动重启内核")
-            requestStart(delay: UInt64(restartAttempts) * 1_000_000_000)
+        if let attempt = restartBudget.next(at: ProcessInfo.processInfo.systemUptime) {
+            AppLog.write("第 \(attempt) 次自动重启内核")
+            requestStart(delay: UInt64(attempt) * 1_000_000_000)
         } else {
             status = .starting
-            lifecycle.replace { [self] in await stopSession("内核反复退出（状态 \(code)），请查看日志") }
+            lifecycle.replace { [self] in await stopSession("内核在 10 分钟内反复退出（状态 \(code)），已暂停自动重启。请检查日志后手动开启代理。") }
         }
     }
 
@@ -592,7 +606,7 @@ final class AppController: ObservableObject {
     /// when the primary recovers, back to 自动选择. Checked on menu open, wake, network changes
     /// and the 15-minute system-scheduled check.
     func checkFailover() async {
-        guard status.isRunning, !checkingFailover, !backupTags.isEmpty,
+        guard networkAvailable != false, status.isRunning, !checkingFailover, !backupTags.isEmpty,
               !settings.mergeAllProfiles, let backupID = settings.backupProfileID,
               backupID != selectedProfile?.id else { return }
         checkingFailover = true
@@ -601,7 +615,7 @@ final class AppController: ObservableObject {
         let client = api
         let url = settings.testURL
         func valid() -> Bool {
-            !Task.isCancelled && status.isRunning && selectionRevision == revision &&
+            !Task.isCancelled && networkAvailable != false && status.isRunning && selectionRevision == revision &&
             settings.backupProfileID == backupID && !settings.mergeAllProfiles
         }
         func health(_ group: String) async -> GroupHealth {
@@ -708,7 +722,10 @@ final class AppController: ObservableObject {
     /// back to 自动选择 when 自动切换 is on, otherwise shows a notice. Runs only on menu open, wake
     /// and a rare background check, never on a timer of its own.
     func checkSelectedNode() async {
-        guard status.isRunning else { return }
+        guard status.isRunning, networkAvailable != false, !checkingSelection, !Task.isCancelled else { return }
+        checkingSelection = true
+        defer { checkingSelection = false }
+        let revision = selectionRevision
         await refreshSnapshot()
         guard status.isRunning, !Task.isCancelled else { return }
         guard let current = snapshot.groups[Groups.select]?.now, current != Groups.direct,
@@ -717,7 +734,8 @@ final class AppController: ObservableObject {
             return
         }
         let delay = (try? await api.testProxy(current, url: settings.testURL, timeoutMs: 5000)) ?? 0
-        guard status.isRunning, !Task.isCancelled, snapshot.groups[Groups.select]?.now == current else { return }
+        guard status.isRunning, !Task.isCancelled, revision == selectionRevision,
+              networkAvailable != false, snapshot.groups[Groups.select]?.now == current else { return }
         if delay > 0 {
             nodeFailures[current] = 0
             nodeNotice = nil
@@ -727,12 +745,22 @@ final class AppController: ObservableObject {
         nodeFailures[current] = failures
         if failures >= 2 && settings.autoFailover {
             AppLog.write("节点 \(current) 连续 \(failures) 次测试失败，切回自动选择")
-            try? await api.select(Groups.auto, in: Groups.select)
+            do {
+                try await api.select(Groups.auto, in: Groups.select)
+                snapshotRead.invalidate()
+                let updated = try await api.snapshot()
+                guard !Task.isCancelled, status.isRunning, selectionRevision == revision,
+                      updated.groups[Groups.select]?.now == Groups.auto else { return }
+                snapshot = updated
+            } catch {
+                if selectionRevision == revision, status.isRunning, !Task.isCancelled {
+                    nodeNotice = "自动选择未确认，请检查当前节点"
+                }
+                return
+            }
             settings.userChoseDirect = false
             nodeFailures[current] = 0
             exitFetchedAt = nil
-            snapshotRead.invalidate()
-            await refreshSnapshot()
             nodeNotice = "\(current) 连不上，已切回自动选择"
         } else {
             nodeNotice = "\(current) 刚才测试连不上"

@@ -395,7 +395,7 @@ print("✅ 下载走节点；App 几乎不占 CPU；内核 CPU 与内存在上�
 PY
 
 step "设置窗口各页截图"
-for tab in profiles nodes rules network stats general updates; do
+for tab in overview profiles nodes rules network stats general updates; do
   link "settings/$tab"
   shot "settings-$tab"
 done
@@ -403,6 +403,17 @@ link onboarding
 shot onboarding
 link whatsnew
 shot whatsnew
+
+step "诊断窗口：打开、取消、重新检查"
+link diagnostic-test/open
+wait_for 10 grep -q "诊断窗口已显示" "$SUPPORT/logs/app.log"
+link diagnostic-test/cancel
+wait_for 10 grep -q "已取消诊断" "$SUPPORT/logs/app.log"
+link diagnostic-test/retry
+wait_for 80 grep -Eq "诊断窗口检查完成，结果数 [1-9][0-9]+" "$SUPPORT/logs/app.log"
+shot diagnostics
+link diagnostic-test/close
+echo "✅ 诊断窗口取消后可重新完成检查"
 
 step "问题报告"
 # Use a node whose name says Japan: the exit (GitHub's Mac runners are in the US) should be flagged.
@@ -415,6 +426,7 @@ zip="$(ls "$HOME"/Desktop/KongPrism-问题报告-*.zip | head -1)"
 unzip -l "$zip"
 mkdir -p "$work/report" && (cd "$work/report" && unzip -q "$zip")
 cat "$work"/report/*/诊断.txt
+grep -q "系统网络路径可用" "$work"/report/*/诊断.txt
 grep -q "经 KongPrism 访问 Google（走节点）：成功" "$work"/report/*/诊断.txt
 grep -q "CI 拦截→拦截" "$work"/report/*/设置摘要.txt
 test -f "$work"/report/*/订阅样本*.yaml
@@ -499,6 +511,7 @@ import sys
 lines = open(sys.argv[1], encoding="utf-8").read().split("\n")
 top = [l for l in lines if not l.startswith("  ")]
 print("第一层", len(top), "项（含分隔线）")
+assert "概览" in top[0], "菜单状态行缺少概览入口"
 assert len(top) <= 14, "第一层菜单太长"
 assert any(l.startswith("工具") for l in top)
 for name in ["诊断连接", "生成问题报告", "复制终端代理命令"]:
@@ -673,7 +686,7 @@ u0="$(grep -c "订阅 127.0.0.1：Clash，5 个节点" "$SUPPORT/logs/app.log")"
 link update
 wait_for 30 bash -c "test \$(grep -c '订阅 127.0.0.1：Clash，5 个节点' '$SUPPORT/logs/app.log') -gt $u0"
 echo "✅ 重新打开后读出保存的订阅链接，订阅更新成功"
-for tab in profiles nodes rules network general updates; do
+for tab in overview profiles nodes rules network general updates; do
   link "settings/$tab"
   shot "dark-settings-$tab"
 done

@@ -13,10 +13,19 @@ enum Diagnostics {
     static let otherClients = ["kongbabel", "clash", "verge", "mihomo", "v2ray", "shadowrocket", "surge", "hiddify", "sing-box",
                                "singbox", "stash", "quantumult", "loon", "flclash", "nekoray", "kong.networkconsole"]
 
-    static func run(controller: AppController) async -> [Line] {
+    static func run(controller: AppController, progress: (String) -> Void = { _ in }) async -> [Line] {
+        progress("检查本机网络、内核和系统代理")
         var lines: [Line] = []
         let settings = controller.settings
         let port = settings.mixedPort
+
+        if let available = controller.networkAvailable {
+            lines.append(Line(ok: available, text: available
+                ? "系统网络路径可用（\(controller.networkLink ?? "未识别接口")），外部访问结果见下方测试"
+                : "系统网络已断开，请先检查 Wi-Fi 或网线，再测试节点"))
+        } else {
+            lines.append(Line(ok: nil, text: "正在识别系统网络路径"))
+        }
 
         // 1. Core
         let running = controller.core.isRunning
@@ -55,7 +64,7 @@ enum Diagnostics {
         } else {
             lines.append(Line(ok: false, text: "系统代理没有指向 KongPrism，当前是：\(current)"))
         }
-        if hasTunDefaultRoute() && !settings.tunMode {
+        if !settings.tunMode, await Shell.background({ hasTunDefaultRoute() }) {
             lines.append(Line(ok: false, text: "发现有 TUN 网卡接管默认路由（通常是另一个代理软件的增强/TUN 模式）"))
         }
 
@@ -75,7 +84,8 @@ enum Diagnostics {
                 lines.append(Line(ok: nil, text: "订阅服务器上次拒绝了请求，自动更新暂停到 \(until.formatted(date: .omitted, time: .shortened))（手动“立即更新”不受影响）"))
             }
             if let usage = profile.usage { lines.append(Line(ok: usage.warning() == nil ? nil : false, text: "用量：\(usage.summary)")) }
-            let stored = controller.activeNodes()
+            let plan = SessionNodes(profiles: controller.profiles, selected: profile, merging: settings.mergeAllProfiles, backupID: nil)
+            let stored = await Shell.background { plan.load(using: SubscriptionState<ProxyNode>()).primary }
             let informational = stored.filter { NodeFilter.isInformational($0.name) }
             let sample = stored.prefix(6).map { "\($0.name)（\($0.protocolLabel)）" }.joined(separator: "、")
             lines.append(Line(ok: stored.isEmpty ? false : nil,
@@ -88,11 +98,12 @@ enum Diagnostics {
             lines.append(Line(ok: false, text: "还没有订阅"))
         }
 
-        // 5. Direct internet
+        guard !Task.isCancelled else { return lines }
+        progress("测试直连和代理访问")
         let direct = await probe("https://www.baidu.com", route: .direct)
         lines.append(Line(ok: direct.ok, text: "不经代理访问百度：\(direct.text)"))
 
-        guard running else { return lines }
+        guard running, !Task.isCancelled else { return lines }
 
         // 5. Through KongPrism
         let domestic = await probe("https://www.baidu.com", route: .viaProxy(port: port))
@@ -101,7 +112,8 @@ enum Diagnostics {
         let foreign = await probe("https://www.google.com/generate_204", route: .viaProxy(port: port))
         lines.append(Line(ok: foreign.ok, text: "经 KongPrism 访问 Google（走节点）：\(foreign.text)"))
 
-        // 6. Nodes
+        guard !Task.isCancelled else { return lines }
+        progress("核对节点选择和响应时间")
         await controller.refreshSnapshot()
         let snapshot = controller.snapshot
         if let now = snapshot.groups[Groups.select]?.now {
@@ -135,7 +147,9 @@ enum Diagnostics {
             if alive.isEmpty { text += "。全部不通：订阅可能过期，或节点协议转换有问题（把本报告发给开发者）" }
             lines.append(Line(ok: !alive.isEmpty, text: text))
         } else if total == 0 {
-            lines.append(Line(ok: false, text: "当前订阅里没有可用节点"))
+            lines.append(Line(ok: nil, text: "未取得自动选择组的节点，无法确认该组可用性"))
+        } else {
+            lines.append(Line(ok: false, text: "内核测速接口未返回有效结果，请稍后重试。当前无法判断节点是否可用"))
         }
         if !controller.droppedNodes.isEmpty {
             lines.append(Line(ok: nil, text: "被内核跳过的节点：\(controller.droppedNodes.prefix(5).joined(separator: "、"))\(controller.droppedNodes.count > 5 ? " 等 \(controller.droppedNodes.count) 个" : "")"))
@@ -145,7 +159,8 @@ enum Diagnostics {
         if !avoided.isEmpty {
             lines.append(Line(ok: nil, text: "自动选择正在避开：\(avoided.keys.sorted().joined(separator: "、"))（近 15 分钟连不上 5 次以上，1 小时后恢复）"))
         }
-        // Exit IP through the proxy (the same lookup the menu uses; remembers which service answered).
+        guard !Task.isCancelled else { return lines }
+        progress("查询出口和服务分流")
         let mainExit = await ExitLookup.fetch(port: port)
         if let exit = mainExit {
             var text = "出口：" + exit.summary
@@ -171,7 +186,8 @@ enum Diagnostics {
         } else if controller.aiCheckPort != nil {
             lines.append(Line(ok: false, text: "AI 服务出口查询失败"))
         }
-        // 0.9: 常用网站体检
+        guard !Task.isCancelled else { return lines }
+        progress("检查常用网站与近期日志")
         for result in await SiteCheck.run(controller: controller) {
             lines.append(Line(ok: result.ok ? nil : false, text: "体检 " + result.line))
         }
@@ -181,10 +197,14 @@ enum Diagnostics {
             lines.append(Line(ok: TunHelper.isInstalled ? nil : false,
                               text: TunHelper.isInstalled ? "增强模式（TUN）已开启" : "增强模式已开启，但辅助程序没有安装"))
         }
-        let coreLog = LogTail.read(controller.core.logURL, bytes: 4 * 1024 * 1024)
-        if !coreLog.isEmpty, let log = Optional(coreLog) {
-            // Which nodes failed to connect, apart from the bursts logged while the Mac slept or switched networks.
-            let stats = CoreLogStats.summarize(log)
+        guard !Task.isCancelled else { return lines }
+        let logURL = controller.core.logURL
+        let (stats, recentErrors) = await Shell.background {
+            let log = LogTail.read(logURL, bytes: 4 * 1024 * 1024)
+            let errors = log.split(whereSeparator: \.isNewline).lazy.filter { $0.contains("ERROR") || $0.contains("FATAL") }.suffix(3).map { String($0) }
+            return (CoreLogStats.summarize(log), Array(errors))
+        }
+        do {
             if let worst = stats.nodes.first {
                 let period = [stats.firstTime, stats.lastTime].compactMap { $0.map { String($0.suffix(8).prefix(5)) } }.joined(separator: "–")
                 let list = stats.nodes.prefix(3).map { "\($0.node) \($0.count) 次" }.joined(separator: "、")
@@ -210,40 +230,13 @@ enum Diagnostics {
             if stats.networkDown > 0 {
                 lines.append(Line(ok: nil, text: "另有 \(stats.networkDown) 条是网络暂时不可用时的报错（睡眠、唤醒或切换 Wi-Fi 时常见，不是节点问题）"))
             }
-            let errors = log.split(whereSeparator: \.isNewline).filter { $0.contains("ERROR") || $0.contains("FATAL") }.suffix(3)
-            for line in errors { lines.append(Line(ok: nil, text: "内核日志：" + LogAnonymizer.anonymize(CheckError.readable(String(line))))) }
+            for line in recentErrors { lines.append(Line(ok: nil, text: "内核日志：" + LogAnonymizer.anonymize(CheckError.readable(line)))) }
         }
         return lines
     }
 
     static func show(controller: AppController) {
-        Task {
-            let lines = await run(controller: controller)
-            let report = lines.map { line -> String in
-                switch line.ok {
-                case true?: return "✅ " + line.text
-                case false?: return "❌ " + line.text
-                case nil: return "• " + line.text
-                }
-            }.joined(separator: "\n")
-            let header = "KongPrism \(AppUpdater.version)（\(AppUpdater.build)） · macOS \(ProcessInfo.processInfo.operatingSystemVersionString)"
-            NSApp.activate(ignoringOtherApps: true)
-            let alert = NSAlert()
-            alert.messageText = "连接诊断"
-            alert.informativeText = report
-            alert.addButton(withTitle: "好")
-            alert.addButton(withTitle: "复制报告")
-            alert.addButton(withTitle: "导出脱敏订阅样本…")
-            switch alert.runModal() {
-            case .alertSecondButtonReturn:
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(header + "\n" + report, forType: .string)
-            case .alertThirdButtonReturn:
-                exportSample(controller: controller)
-            default:
-                break
-            }
-        }
+        DiagnosticWindow.shared.present(controller)
     }
 
     /// Downloads the current subscription again and saves it with every secret replaced,
@@ -304,13 +297,13 @@ enum Diagnostics {
             parts.append("HTTP \(settings[kCFNetworkProxiesHTTPProxy as String] ?? "?"):\(settings[kCFNetworkProxiesHTTPPort as String] ?? "?")")
         }
         if (settings[kCFNetworkProxiesProxyAutoConfigEnable as String] as? Int) == 1 {
-            parts.append("PAC \(settings[kCFNetworkProxiesProxyAutoConfigURLString as String] ?? "")")
+            parts.append("PAC 已开启")
         }
         return parts.isEmpty ? "未设置" : parts.joined(separator: "，")
     }
 
     /// `route -n get default` names a utun interface when a TUN client owns the default route.
-    private static func hasTunDefaultRoute() -> Bool {
+    nonisolated private static func hasTunDefaultRoute() -> Bool {
         Shell.run("/sbin/route", ["-n", "get", "default"], timeout: 5).output
             .split(whereSeparator: \.isNewline)
             .contains { $0.contains("interface:") && $0.contains("utun") }

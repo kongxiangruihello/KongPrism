@@ -3,10 +3,11 @@ import SwiftUI
 import KongPrismCore
 
 enum SettingsTab: String, CaseIterable, Identifiable {
-    case profiles, nodes, rules, network, stats, general, updates
+    case overview, profiles, nodes, rules, network, stats, general, updates
     var id: String { rawValue }
     var title: String {
         switch self {
+        case .overview: return "概览"
         case .profiles: return "订阅"
         case .nodes: return "节点"
         case .general: return "常规"
@@ -18,6 +19,7 @@ enum SettingsTab: String, CaseIterable, Identifiable {
     }
     var symbol: String {
         switch self {
+        case .overview: return "gauge.medium"
         case .profiles: return "tray.full"
         case .nodes: return "point.3.connected.trianglepath.dotted"
         case .general: return "gearshape"
@@ -41,7 +43,7 @@ final class SettingsWindowController {
             let window = NSWindow(contentViewController: hosting)
             window.title = "KongPrism"
             window.styleMask = [.titled, .closable, .miniaturizable, .resizable]
-            window.setContentSize(NSSize(width: 680, height: 520))
+            window.setContentSize(NSSize(width: 760, height: 570))
             window.isReleasedWhenClosed = false
             window.center()
             self.window = window
@@ -61,6 +63,7 @@ struct SettingsView: View {
 
     var body: some View {
         TabView(selection: $selection.tab) {
+            OverviewView(selection: selection).tabItem { Label(SettingsTab.overview.title, systemImage: SettingsTab.overview.symbol) }.tag(SettingsTab.overview)
             ProfilesView().tabItem { Label(SettingsTab.profiles.title, systemImage: SettingsTab.profiles.symbol) }.tag(SettingsTab.profiles)
             NodesView().tabItem { Label(SettingsTab.nodes.title, systemImage: SettingsTab.nodes.symbol) }.tag(SettingsTab.nodes)
             RulesView().tabItem { Label(SettingsTab.rules.title, systemImage: SettingsTab.rules.symbol) }.tag(SettingsTab.rules)
@@ -71,7 +74,7 @@ struct SettingsView: View {
                 .tabItem { Label(SettingsTab.updates.title, systemImage: SettingsTab.updates.symbol) }.tag(SettingsTab.updates)
         }
         .padding()
-        .frame(minWidth: 620, minHeight: 460)
+        .frame(minWidth: 680, minHeight: 460)
     }
 }
 
@@ -341,6 +344,7 @@ struct GeneralView: View {
 
 struct NetworkSettingsView: View {
     @EnvironmentObject var controller: AppController
+    @AppStorage("networkChangeAlerts") private var alerts = true
     @State private var mixedPort = ""
     @State private var apiPort = ""
 
@@ -350,6 +354,11 @@ struct NetworkSettingsView: View {
                 Toggle("开启代理时设置系统代理", isOn: $controller.settings.setSystemProxy)
                     .disabled(controller.settings.tunMode)
                 Text("关闭后只运行内核，可在浏览器插件或终端里手动指向 127.0.0.1:\(String(controller.settings.mixedPort))。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Section("网络提醒") {
+                Toggle("网络断开、恢复或切换时显示弹窗", isOn: $alerts)
+                Text("提醒会在 5 秒后自动关闭。关闭提醒不影响网络自动切换。")
                     .font(.caption).foregroundStyle(.secondary)
             }
             Section("按网络自动切换") {

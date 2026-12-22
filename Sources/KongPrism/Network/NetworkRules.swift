@@ -76,6 +76,7 @@ final class NetworkWatcher {
     private var pending: Task<Void, Never>?
     private var transitions = NetworkTransitions()
     private lazy var popup = NetworkPopup()
+    var onPath: ((Bool, String?) -> Void)?
     var onChange: ((NetworkFingerprint?) -> Void)?
     private(set) var current: NetworkFingerprint?
 
@@ -101,7 +102,9 @@ final class NetworkWatcher {
                 (path.usesInterfaceType(.wiredEthernet) ? "以太网" : (path.usesInterfaceType(.cellular) ? "蜂窝网络" : nil))
             let fingerprint = online ? await Shell.background { NetworkFingerprint.current() } : nil
             guard !Task.isCancelled else { return }
-            if let event = transitions.observe(online: online, transport: link, router: fingerprint?.routerMAC) {
+            onPath?(online, link)
+            if let event = transitions.observe(online: online, transport: link, router: fingerprint?.routerMAC),
+               (UserDefaults.standard.object(forKey: "networkChangeAlerts") as? Bool) ?? true {
                 let detail = fingerprint?.wifiName.map { "Wi-Fi · " + $0 } ?? link ?? "系统网络路径已就绪"
                 switch event {
                 case .offline: popup.show(title: "网络已断开", detail: "当前没有可用的网络连接", offline: true)

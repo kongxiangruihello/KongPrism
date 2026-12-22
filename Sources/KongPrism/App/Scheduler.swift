@@ -22,6 +22,8 @@ final class Scheduler {
         }
         // Only does anything while a hand-picked node is selected (groups test themselves).
         schedule("node-health", every: 15 * 60) { controller in
+            controller.verifyCoreAlive()
+            guard controller.status.isRunning else { return }
             await controller.checkSelectedNode()
             await controller.checkFailover()
             await controller.checkFailingNodes()
@@ -52,9 +54,9 @@ final class Scheduler {
         activity.interval = interval
         activity.tolerance = interval / 4
         activity.qualityOfService = .utility
-        activity.schedule { [weak self] completion in
+        activity.schedule { [weak self, weak activity] completion in
             Task { @MainActor in
-                guard let controller = self?.controller else { completion(.finished); return }
+                guard let self, let activity, self.activities.contains(where: { $0 === activity }), let controller = self.controller else { completion(.finished); return }
                 if activity.shouldDefer { completion(.deferred); return }
                 await work(controller)
                 completion(.finished)

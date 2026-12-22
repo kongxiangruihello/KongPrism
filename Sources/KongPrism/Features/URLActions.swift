@@ -8,12 +8,12 @@ import KongPrismCore
 
 /// kongprism://connect · disconnect · toggle · mode/rule|global|direct · node/<名称> · test · update
 /// · recover（断开旧连接并重新测速）· sync（iCloud 同步）· reload（重载内核）· menu（菜单导出到 menu.txt）
-/// · settings/<订阅|节点|分流|网络|统计|常规|更新>（或 profiles/nodes/rules/network/stats/general/updates）· report · onboarding
+/// · settings/<概览|订阅|节点|分流|网络|统计|常规|更新>（或 overview/profiles/nodes/rules/network/stats/general/updates）· report · onboarding
 /// For Shortcuts, KongSeek, scripts. Import links (kongprism://install-config?url=…) are handled by Importer.
 enum URLActions {
     static let actions: Set<String> = ["connect", "disconnect", "toggle", "mode", "node", "test", "update", "settings", "report", "onboarding", "rules",
                                           "recover", "sync", "reload", "menu", "whatsnew",
-                                          "tun", "uninstall", "export", "import", "install-update"]
+                                          "tun", "uninstall", "export", "import", "install-update", "diagnostic-test"]
     /// Set by the app delegate, which owns the settings window.
     @MainActor static var openSettings: ((SettingsTab) -> Void)?
     /// Set by the app delegate: the status menu as text (kongprism://menu writes it to menu.txt).
@@ -91,6 +91,9 @@ enum URLActions {
             let key = argument.lowercased()
             let tab = SettingsTab(rawValue: key) ?? SettingsTab.allCases.first { $0.title.hasPrefix(argument) && !argument.isEmpty } ?? .general
             openSettings?(tab)
+        case "diagnostic-test":
+            guard ciActions else { return }
+            DiagnosticWindow.shared.exercise(controller, action: argument)
         case "report": ProblemReport.create(controller: controller)
         case "onboarding": Onboarding.show()
         case "rules": Task { await controller.updateRules(userInitiated: true) }
