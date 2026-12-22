@@ -24,10 +24,24 @@ struct OverviewView: View {
         guard let group = controller.snapshot.groups[Groups.select]?.now else { return "等待内核响应" }
         return controller.snapshot.groups[group]?.now ?? group
     }
+    private var latency: String {
+        if controller.testing { return "测速中…" }
+        guard running, let ms = controller.snapshot.delays[node], ms > 0 else { return "暂无记录" }
+        return "\(ms) ms"
+    }
+
+    private var usage: String {
+        if controller.settings.mergeAllProfiles { return "请按订阅查看用量" }
+        return controller.selectedProfile?.usage?.summary ?? "订阅未提供用量信息"
+    }
+
+    private var route: String {
+        ["rule": "规则", "direct": "直连", "global": "全局"][controller.settings.mode.lowercased()] ?? controller.settings.mode
+    }
+
     private var mode: String {
         let method = controller.settings.tunMode ? "增强模式" : (controller.settings.setSystemProxy ? "系统代理" : "手动代理")
-        let route = ["rule": "规则", "direct": "直连", "global": "全局"][controller.settings.mode.lowercased()] ?? controller.settings.mode
-        return method + "  ·  " + route
+        return method + "  ·  端口 \(controller.settings.mixedPort)"
     }
     private var subscription: String {
         controller.settings.mergeAllProfiles ? "合并订阅 · \(controller.profiles.count) 个" : controller.selectedProfile?.name ?? "尚未添加"
@@ -69,8 +83,24 @@ struct OverviewView: View {
                 }
                 HStack(spacing: 12) {
                     tile("当前节点", node, "point.3.connected.trianglepath.dotted", .nodes)
-                    tile("分流设置", mode, "arrow.triangle.branch", .rules)
+                    tile("分流设置", route, "arrow.triangle.branch", .rules)
                 }
+                VStack(spacing: 10) {
+                    HStack {
+                        Label("最近节点延迟", systemImage: "waveform.path.ecg").foregroundStyle(.secondary)
+                        Text(latency).monospacedDigit()
+                        Spacer()
+                        Button("查看流量统计") { selection.tab = .stats }.buttonStyle(.link)
+                    }
+                    Divider()
+                    HStack {
+                        Label("订阅用量", systemImage: "chart.pie").foregroundStyle(.secondary)
+                        Spacer()
+                        Text(usage).lineLimit(1).truncationMode(.middle).help(usage)
+                    }
+                }
+                .padding(16)
+                .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 12))
                 HStack {
                     Text(running ? "内核已配置 \(controller.configNodeCount) 个节点" : "通过菜单栏顶部的状态行可回到概览")
                         .font(.callout).foregroundStyle(.secondary)

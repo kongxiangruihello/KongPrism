@@ -54,9 +54,10 @@ final class Scheduler {
         activity.interval = interval
         activity.tolerance = interval / 4
         activity.qualityOfService = .utility
-        activity.schedule { [weak self, weak activity] completion in
+        let identity = ObjectIdentifier(activity)
+        activity.schedule { [weak self] completion in
             Task { @MainActor in
-                guard let self, let activity, self.activities.contains(where: { $0 === activity }), let controller = self.controller else { completion(.finished); return }
+                guard let self, let activity = self.activities.first(where: { ObjectIdentifier($0) == identity }), let controller = self.controller else { completion(.finished); return }
                 if activity.shouldDefer { completion(.deferred); return }
                 await work(controller)
                 completion(.finished)
