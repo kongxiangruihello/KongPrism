@@ -76,11 +76,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        Task { @MainActor in
-            await AppController.shared.prepareForShutdown()
-            sender.reply(toApplicationShouldTerminate: true)
-        }
-        return .terminateLater
+        AppController.shared.canTerminateNow() ? .terminateNow : .terminateCancel
     }
 
     func applicationWillTerminate(_ notification: Notification) {

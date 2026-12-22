@@ -8,6 +8,7 @@ final class ConnectionCoordinatorTests: XCTestCase {
         for i in 0..<20 { queue.replace { ran.append(i) } }
         await queue.drain()
         XCTAssertEqual(ran, [19])
+        XCTAssertFalse(queue.isBusy)
     }
 
     @MainActor func testDisconnectWaitsForUninterruptibleStart() async {
@@ -20,6 +21,7 @@ final class ConnectionCoordinatorTests: XCTestCase {
             if !Task.isCancelled { events.append("enabled") }
         }
         while release == nil { await Task.yield() }
+        XCTAssertTrue(queue.isBusy)
         queue.replace { events.append("stopped") }
         await Task.yield()
         XCTAssertTrue(events.isEmpty)

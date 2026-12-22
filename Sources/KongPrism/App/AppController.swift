@@ -202,9 +202,18 @@ final class AppController: ObservableObject {
     }
 
     /// Called from applicationWillTerminate: put the network back the way it was.
-    func prepareForShutdown() async {
+    // A modal terminateLater loop entered from a main-queue update callback can
+    // block the very main-actor continuation that must reply to AppKit.
+    func canTerminateNow() -> Bool {
         reloadTask?.cancel()
-        await lifecycle.close()
+        guard lifecycle.isBusy else { return true }
+        if !lifecycle.isClosing {
+            Task { @MainActor in
+                await lifecycle.close()
+                NSApp.terminate(nil)
+            }
+        }
+        return false
     }
 
     func shutdown() {
