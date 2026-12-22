@@ -815,7 +815,7 @@ final class AppController: ObservableObject {
         pushTask = Task {
             try? await Task.sleep(nanoseconds: 2_000_000_000)
             guard !Task.isCancelled, settings.iCloudSync else { return }
-            if let incoming = ICloudSync.read(), !mergeCloud(incoming) { return }
+            guard mergePendingCloud() else { return }
             let entries = profiles.map { profile in
                 ICloudSync.Payload.Entry(id: profile.id, name: profile.name, url: profile.url, userAgent: profile.userAgent,
                                          workingUserAgent: profile.workingUserAgent,
@@ -841,8 +841,22 @@ final class AppController: ObservableObject {
 
     /// Adds subscriptions found in iCloud Drive and takes newer custom rules. Never deletes.
     func pullFromICloud() {
-        guard settings.iCloudSync, let payload = ICloudSync.read() else { return }
-        _ = mergeCloud(payload)
+        guard settings.iCloudSync else { return }
+        _ = mergePendingCloud()
+    }
+
+    private func mergePendingCloud() -> Bool {
+        guard let incoming = ICloudSync.readSnapshot() else {
+            let fm = FileManager.default
+            return !fm.fileExists(atPath: ICloudSync.file.path) &&
+                !fm.fileExists(atPath: ICloudSync.folder.appendingPathComponent(".sync.json.icloud").path)
+        }
+        // A local edit can be newer even when another Mac's clock is ahead.
+        // Do not replay the last accepted file just before publishing that edit.
+        if settings.lastSyncRead != nil, ICloudSync.alreadyApplied(incoming.digest) { return true }
+        guard mergeCloud(incoming.payload) else { return false }
+        ICloudSync.remember(incoming.digest)
+        return true
     }
 
     // Delayed deliveries and two writes in the same second can both carry new IDs.

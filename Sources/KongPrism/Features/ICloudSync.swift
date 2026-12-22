@@ -1,5 +1,6 @@
 import AppKit
 import Carbon
+import CryptoKit
 import KongPrismCore
 
 // MARK: - iCloud 云盘同步
@@ -47,21 +48,39 @@ enum ICloudSync {
         FileManager.default.fileExists(atPath: folder.deletingLastPathComponent().path)
     }
 
+    private static let appliedKey = "KongPrism.appliedCloudDigest"
+    static func alreadyApplied(_ digest: String) -> Bool {
+        UserDefaults.standard.string(forKey: appliedKey) == digest
+    }
+
+    static func remember(_ digest: String) {
+        UserDefaults.standard.set(digest, forKey: appliedKey)
+    }
+
+    private static func digest(_ data: Data) -> String {
+        Data(SHA256.hash(data: data)).base64EncodedString()
+    }
+
     static func write(_ bundle: Payload) throws {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         encoder.dateEncodingStrategy = .iso8601
-        try encoder.encode(bundle).write(to: file, options: .atomic)
+        let data = try encoder.encode(bundle)
+        try data.write(to: file, options: .atomic)
+        remember(digest(data))
     }
 
-    static func read() -> Payload? {
+    static func read() -> Payload? { readSnapshot()?.payload }
+
+    static func readSnapshot() -> (payload: Payload, digest: String)? {
         // An iCloud placeholder (not downloaded yet) is named .sync.json.icloud; ask for it.
         try? FileManager.default.startDownloadingUbiquitousItem(at: file)
         guard let data = try? Data(contentsOf: file) else { return nil }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        return try? decoder.decode(Payload.self, from: data)
+        guard let payload = try? decoder.decode(Payload.self, from: data) else { return nil }
+        return (payload, digest(data))
     }
 
     static var deviceName: String { Host.current().localizedName ?? "Mac" }

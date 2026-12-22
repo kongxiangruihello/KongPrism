@@ -581,6 +581,7 @@ if grep -q "等待端口释放" "$SUPPORT/logs/app.log"; then
   echo "关闭增强模式后等待端口 ${waited} 秒"
   python3 -c "import sys; assert float(sys.argv[1]) < 5, '关闭增强模式后断网太久'" "$waited"
 fi
+python3 -c "import json,sys; assert json.load(open(sys.argv[1]))['favoriteNodes'] == ['CI 日本 01'], '云端旧文件重复覆盖了导入的收藏'" "$SUPPORT/settings.json"
 echo "✅ App 内开启增强模式：全部流量经过内核；关闭后 root 内核退出、端口释放、回到系统代理模式"
 
 step "关闭代理，系统代理复原"
