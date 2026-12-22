@@ -19,6 +19,14 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         menu.delegate = self
         menu.autoenablesItems = false
         item.menu = menu
+        NetworkPopup.iconFrame = { [weak self] in
+            guard let button = self?.item.button, let window = button.window, window.isVisible,
+                  window.occlusionState.contains(.visible), !button.isHidden else { return nil }
+            let rect = button.cell?.imageRect(forBounds: button.bounds) ?? button.bounds
+            let target = rect.isEmpty ? button.bounds : rect
+            return window.convertToScreen(button.convert(target, to: nil))
+        }
+        NetworkPopup.openOverview = { [weak self] in self?.openSettings?(.overview) }
         item.button?.toolTip = "KongPrism"
         item.button?.setAccessibilityLabel("KongPrism")
         updateIcon()
@@ -98,6 +106,13 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         }
         let headerItem = action(header + (controller.settings.tunMode && status.isRunning ? " · 增强模式" : "") + "  ›  概览", #selector(showOverview), key: "")
         headerItem.toolTip = "打开连接概览"
+        headerItem.image = item.button?.image
+        if !header.hasPrefix("⚠︎") {
+            let title = NSMutableAttributedString(string: "KongPrism   ", attributes: [
+                .font: NSFont(name: "Baskerville-SemiBold", size: 16) ?? NSFont.boldSystemFont(ofSize: 14)])
+            title.append(NSAttributedString(string: headerItem.title, attributes: [.font: NSFont.menuFont(ofSize: 13)]))
+            headerItem.attributedTitle = title
+        }
         if case .failed = status { headerItem.attributedTitle = wrapped(header) }
         menu.addItem(headerItem)
         if status.isRunning, let exit = controller.exitInfo {

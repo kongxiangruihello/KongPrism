@@ -52,6 +52,14 @@ struct PopupTest {
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
         let popup = NetworkPopup()
+        let bounds = NSRect(x: -1440, y: 0, width: 1440, height: 875)
+        for x in [-1340, -720, -50] {
+            let rect = NSRect(x: x, y: 875, width: 18, height: 20)
+            let layout = NetworkPopup.placement(area: bounds, icon: rect)
+            precondition(bounds.contains(layout.frame))
+            precondition(abs(layout.frame.minX + layout.tip! - rect.midX) < 1)
+        }
+        precondition(NetworkPopup.placement(area: bounds, icon: nil).tip == nil)
         let wasActive = app.isActive
         func panels() -> [NSWindow] { app.windows.filter { $0 is NSPanel && $0.isVisible && $0.level == .statusBar } }
         popup.show(title: "网络已断开", detail: "当前没有可用的网络连接", offline: true)
@@ -63,7 +71,7 @@ struct PopupTest {
         }
         precondition(panels().count == 1 && panels()[0].styleMask.contains(.nonactivatingPanel))
         precondition(!panels()[0].isKeyWindow && (wasActive || !app.isActive))
-        DispatchQueue.main.asyncAfter(deadline: .now() + 6) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8) {
             precondition(panels().isEmpty)
             withExtendedLifetime(popup) { print("✅ 网络提醒可关闭、单窗口、不抢焦点、自动消失") }
             exit(0)
@@ -415,6 +423,8 @@ link diagnostic-test/summary
 wait_for 10 grep -q "诊断摘要仅含分类及计数" "$SUPPORT/logs/app.log"
 shot diagnostics
 link diagnostic-test/close
+link diagnostic-test/popup
+shot network-popup 1
 echo "✅ 诊断窗口取消后可重新完成检查"
 
 step "问题报告"
@@ -691,6 +701,7 @@ echo "✅ 重新打开后读出保存的订阅链接，订阅更新成功"
 for tab in overview profiles nodes rules network general updates; do
   link "settings/$tab"
   shot "dark-settings-$tab"
+  if [[ "$tab" == network ]]; then link diagnostic-test/popup; shot dark-popup 1; fi
 done
 link onboarding
 shot dark-onboarding

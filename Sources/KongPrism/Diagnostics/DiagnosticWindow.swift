@@ -30,6 +30,7 @@ final class DiagnosticWindow: NSObject, NSWindowDelegate {
     func exercise(_ controller: AppController, action: String) {
         guard URLActions.ciActions else { return }
         switch action {
+        case "popup": controller.previewNetworkPopup()
         case "open":
             present(controller)
             if window?.isVisible == true { AppLog.write("诊断窗口已显示") }

@@ -76,6 +76,13 @@ final class NetworkWatcher {
     private var pending: Task<Void, Never>?
     private var transitions = NetworkTransitions()
     private lazy var popup = NetworkPopup()
+    var statusText: (() -> String)?
+    private var previousLink: String?
+
+    func preview() {
+        popup.show(title: "已切换网络", detail: "示例 · Wi-Fi  →  以太网", offline: false, status: statusText?() ?? "代理未开启")
+    }
+
     var onPath: ((Bool, String?) -> Void)?
     var onChange: ((NetworkFingerprint?) -> Void)?
     private(set) var current: NetworkFingerprint?
@@ -102,19 +109,29 @@ final class NetworkWatcher {
                 (path.usesInterfaceType(.wiredEthernet) ? "以太网" : (path.usesInterfaceType(.cellular) ? "蜂窝网络" : nil))
             let fingerprint = online ? await Shell.background { NetworkFingerprint.current() } : nil
             guard !Task.isCancelled else { return }
+            let before = previousLink
+            let currentLink = link == "Wi-Fi" ? (fingerprint?.wifiName.map { "Wi-Fi · " + $0 } ?? link) : link
+            if online { previousLink = currentLink }
             onPath?(online, link)
+            if current != fingerprint {
+                current = fingerprint
+                onChange?(fingerprint)
+            }
             if let event = transitions.observe(online: online, transport: link, router: fingerprint?.routerMAC),
                (UserDefaults.standard.object(forKey: "networkChangeAlerts") as? Bool) ?? true {
-                let detail = fingerprint?.wifiName.map { "Wi-Fi · " + $0 } ?? link ?? "系统网络路径已就绪"
+                let detail = currentLink ?? "系统网络路径已就绪"
+                let status = statusText?() ?? "代理未开启"
                 switch event {
-                case .offline: popup.show(title: "网络已断开", detail: "当前没有可用的网络连接", offline: true)
-                case .restored: popup.show(title: "网络已恢复", detail: detail, offline: false)
-                case .switched: popup.show(title: "已切换网络", detail: detail, offline: false)
+                case .offline:
+                    let note = before.map { "此前使用 " + $0 } ?? "当前没有可用的网络连接"
+                    popup.show(title: "网络已断开", detail: note, offline: true, status: status)
+                case .restored:
+                    popup.show(title: "网络已恢复", detail: detail, offline: false, status: status)
+                case .switched:
+                    let change = before.flatMap { $0 == detail ? nil : $0 + "  →  " + detail }
+                    popup.show(title: "已切换网络", detail: change ?? detail, offline: false, status: status)
                 }
             }
-            guard fingerprint != current else { return }
-            current = fingerprint
-            onChange?(fingerprint)
         }
     }
 }

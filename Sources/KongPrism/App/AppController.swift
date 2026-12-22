@@ -215,10 +215,25 @@ final class AppController: ObservableObject {
             if !available { self.networkRecovery?.cancel() }
         }
         networkWatcher.onChange = { [weak self] fingerprint in self?.networkChanged(fingerprint) }
+        networkWatcher.statusText = { [weak self] in self?.popupStatus ?? "代理未开启" }
         networkWatcher.start()
 
         applyHotKey()
         pullFromICloud()
+    }
+
+    func previewNetworkPopup() { networkWatcher.preview() }
+
+    private var popupStatus: String {
+        let route = ["direct": "直连模式", "global": "全局模式", "rule": "规则模式"][settings.mode.lowercased()] ?? "自定义模式"
+        switch status {
+        case .stopped: return "代理未开启"
+        case .starting: return "正在连接  ·  " + route
+        case .failed: return "代理启动失败  ·  请检查连接"
+        case .running:
+            let kind = settings.tunMode ? "增强代理" : (settings.setSystemProxy ? "系统代理" : "手动代理")
+            return kind + "已开启  ·  " + route
+        }
     }
 
     func applyHotKey() {

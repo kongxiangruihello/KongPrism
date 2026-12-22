@@ -357,8 +357,12 @@ struct NetworkSettingsView: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
             Section("网络提醒") {
-                Toggle("网络断开、恢复或切换时显示弹窗", isOn: $alerts)
-                Text("提醒会在 5 秒后自动关闭。关闭提醒不影响网络自动切换。")
+                HStack {
+                    Toggle("网络断开、恢复或切换时显示弹窗", isOn: $alerts)
+                    Spacer()
+                    Button("预览提醒") { controller.previewNetworkPopup() }
+                }
+                Text("提醒会在 7 秒后自动关闭。关闭提醒不影响网络自动切换。")
                     .font(.caption).foregroundStyle(.secondary)
             }
             Section("按网络自动切换") {
