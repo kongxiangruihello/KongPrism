@@ -123,6 +123,11 @@ struct ClashAPI {
         let start: Date?
     }
 
+    func totals() async throws -> TrafficTotals {
+        let data = try await request("/connections", timeout: 1)
+        return try JSONDecoder().decode(TrafficTotals.self, from: data)
+    }
+
     func connections() async throws -> (connections: [Connection], upload: Int64, download: Int64) {
         let data = try await request("/connections")
         guard let json = JSONValue.parse(data) else { return ([], 0, 0) }

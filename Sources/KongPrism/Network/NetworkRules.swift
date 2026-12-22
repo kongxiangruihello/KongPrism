@@ -74,12 +74,17 @@ struct NetworkFingerprint: Equatable {
 final class NetworkWatcher {
     private let monitor = NWPathMonitor()
     private var pending: Task<Void, Never>?
+    private var transitions = NetworkTransitions()
+    private lazy var popup = NetworkPopup()
     var onChange: ((NetworkFingerprint?) -> Void)?
     private(set) var current: NetworkFingerprint?
 
     func start() {
-        monitor.pathUpdateHandler = { [weak self] _ in
-            Task { @MainActor in self?.scheduleCheck() }
+        monitor.pathUpdateHandler = { [weak self] path in
+            Task { @MainActor in
+                guard let self else { return }
+                self.scheduleCheck(after: path.status == .satisfied ? 1.5 : 2.5)
+            }
         }
         monitor.start(queue: DispatchQueue(label: "KongPrism.network", qos: .utility))
     }
@@ -90,7 +95,20 @@ final class NetworkWatcher {
         pending = Task {
             try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
             guard !Task.isCancelled else { return }
-            let fingerprint = await Shell.background { NetworkFingerprint.current() }
+            let path = monitor.currentPath
+            let online = path.status == .satisfied
+            let link: String? = path.usesInterfaceType(.wifi) ? "Wi-Fi" :
+                (path.usesInterfaceType(.wiredEthernet) ? "以太网" : (path.usesInterfaceType(.cellular) ? "蜂窝网络" : nil))
+            let fingerprint = online ? await Shell.background { NetworkFingerprint.current() } : nil
+            guard !Task.isCancelled else { return }
+            if let event = transitions.observe(online: online, transport: link, router: fingerprint?.routerMAC) {
+                let detail = fingerprint?.wifiName.map { "Wi-Fi · " + $0 } ?? link ?? "系统网络路径已就绪"
+                switch event {
+                case .offline: popup.show(title: "网络已断开", detail: "当前没有可用的网络连接", offline: true)
+                case .restored: popup.show(title: "网络已恢复", detail: detail, offline: false)
+                case .switched: popup.show(title: "已切换网络", detail: detail, offline: false)
+                }
+            }
             guard fingerprint != current else { return }
             current = fingerprint
             onChange?(fingerprint)

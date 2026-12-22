@@ -42,6 +42,39 @@ cleanup() {
 }
 trap cleanup EXIT
 
+step "网络变化弹窗：非激活、单实例、自动消失"
+cat > "$work/PopupTest.swift" <<'SWIFT'
+import AppKit
+
+@main
+struct PopupTest {
+    @MainActor static func main() {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+        let popup = NetworkPopup()
+        let wasActive = app.isActive
+        func panels() -> [NSWindow] { app.windows.filter { $0 is NSPanel && $0.isVisible && $0.level == .statusBar } }
+        popup.show(title: "网络已断开", detail: "当前没有可用的网络连接", offline: true)
+        precondition(panels().count == 1)
+        popup.dismiss()
+        precondition(panels().isEmpty)
+        for _ in 0..<20 {
+            popup.show(title: "网络已恢复", detail: "Wi-Fi", offline: false)
+        }
+        precondition(panels().count == 1 && panels()[0].styleMask.contains(.nonactivatingPanel))
+        precondition(!panels()[0].isKeyWindow && (wasActive || !app.isActive))
+        DispatchQueue.main.asyncAfter(deadline: .now() + 6) {
+            precondition(panels().isEmpty)
+            withExtendedLifetime(popup) { print("✅ 网络提醒可关闭、单窗口、不抢焦点、自动消失") }
+            exit(0)
+        }
+        app.run()
+    }
+}
+SWIFT
+xcrun swiftc -parse-as-library Sources/KongPrism/Network/NetworkPopup.swift "$work/PopupTest.swift" -o "$work/PopupTest"
+"$work/PopupTest"
+
 step "节点和订阅（本机模拟机场）"
 IP="$(ipconfig getifaddr en0 || ipconfig getifaddr en1 || true)"
 [[ -n "$IP" ]] || IP="$(ifconfig | awk '/inet / && $2 != "127.0.0.1" {print $2; exit}')"
@@ -484,6 +517,18 @@ assert float(timing["build_ms"]) < 100, "菜单构建太慢"
 assert float(timing["refresh_ms"]) < 500, "向内核取数据太慢"
 print("✅ 有新功能提示；订阅错误简短；菜单打开快")
 PY
+
+step "反复刷新菜单后的常驻内存"
+before="$(rss_mb "$APP_PID")"
+for _ in $(seq 1 15); do
+  rm -f "$SUPPORT/menu.txt"
+  link menu
+  wait_for 10 grep -q '#timing' "$SUPPORT/menu.txt"
+done
+sleep 2
+after="$(rss_mb "$APP_PID")"
+echo "连续刷新 15 次：App RSS ${before} → ${after} MB"
+test "$after" -lt 250 && test "$((after - before))" -lt 40 || { echo "菜单刷新后内存增长异常"; exit 1; }
 
 step "AI 服务出口检测入口"
 python3 - "$SUPPORT/runtime/config.json" "$API" <<'PY'
