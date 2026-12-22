@@ -578,6 +578,18 @@ if [[ "$SYSTEM_PROXY" == true ]]; then
   echo "✅ 系统代理已复原"
 fi
 
+step "启动后立即断开，不允许旧任务重新接管代理"
+link connect
+sleep 0.15
+link disconnect
+wait_for 20 bash -c "! curl -s -m 2 http://127.0.0.1:$API/version"
+sleep 3
+! api /version || exit 1
+if [[ "$SYSTEM_PROXY" == true ]]; then
+  if scutil --proxy | grep -q "HTTPPort : $PORT"; then echo "❌ 取消启动后代理仍开启"; exit 1; fi
+fi
+echo "✅ 取消启动后没有重新接管代理"
+
 step "异常退出记录"
 kill -9 "$APP_PID"
 sleep 1

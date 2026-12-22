@@ -11,8 +11,8 @@ enum SystemProxy {
     static let defaultBypass = ["127.0.0.1", "localhost", "*.local", "::1", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
                                 "169.254.0.0/16", "timestamp.apple.com", "sequoia.apple.com", "seed-sequoia.siri.apple.com"]
 
-    struct Entry: Codable {
-        struct Value: Codable { var enabled: Bool; var server: String; var port: Int }
+    struct Entry: Codable, Equatable {
+        struct Value: Codable, Equatable { var enabled: Bool; var server: String; var port: Int }
         var service: String
         var web: Value
         var secure: Value
@@ -52,7 +52,15 @@ enum SystemProxy {
     static func enable(port: Int) throws {
         let services = try enabledServices()
         guard !services.isEmpty else { throw Failure(message: "找不到可用的网络服务") }
-        if !hasBackup { Store.save(try services.map(capture), to: Paths.proxyBackup) }
+        var entries = try savedEntries()
+        let missing = services.filter { service in !entries.contains { $0.service == service } }
+        if !missing.isEmpty {
+            entries += try missing.map(capture)
+            Store.save(entries, to: Paths.proxyBackup)
+            guard try savedEntries() == entries else {
+                throw Failure(message: "无法核实系统代理备份，未修改系统设置")
+            }
+        }
         var commands: [[String]] = []
         for service in services {
             commands += [
@@ -64,13 +72,22 @@ enum SystemProxy {
             ]
         }
         try apply(commands)
+        for service in services {
+            let current = try capture(service)
+            guard [current.web, current.secure, current.socks].allSatisfy({
+                $0.enabled && $0.server == "127.0.0.1" && $0.port == port
+            }), !current.autoProxyEnabled, Set(current.bypass) == Set(defaultBypass) else {
+                throw Failure(message: "系统代理设置未生效：\(service)")
+            }
+        }
         AppLog.write("系统代理已指向 127.0.0.1:\(port)（\(services.joined(separator: "、"))）")
     }
 
     /// Puts back the saved settings. Without a backup, turns the three proxies off on every service that points at 127.0.0.1.
     static func restore(port: Int) throws {
         var commands: [[String]] = []
-        if let entries = Store.load([Entry].self, from: Paths.proxyBackup) {
+        let entries = try savedEntries()
+        if !entries.isEmpty {
             for entry in entries {
                 let service = entry.service
                 for (kind, value) in [("webproxy", entry.web), ("securewebproxy", entry.secure), ("socksfirewallproxy", entry.socks)] {
@@ -85,14 +102,25 @@ enum SystemProxy {
             }
         } else {
             for service in try enabledServices() {
-                let web = value(run(["-getwebproxy", service]).output)
+                let web = try capture(service).web
                 guard web.server == "127.0.0.1", web.port == port else { continue }
                 commands += [["-setwebproxystate", service, "off"], ["-setsecurewebproxystate", service, "off"],
                              ["-setsocksfirewallproxystate", service, "off"]]
             }
         }
         if !commands.isEmpty { try apply(commands) }
-        try? FileManager.default.removeItem(at: Paths.proxyBackup)
+        for entry in entries {
+            let actual = try capture(entry.service)
+            func matches(_ a: Entry.Value, _ b: Entry.Value) -> Bool {
+                a.enabled == b.enabled && (b.server.isEmpty || b.port <= 0 || (a.server == b.server && a.port == b.port))
+            }
+            guard matches(actual.web, entry.web), matches(actual.secure, entry.secure),
+                  matches(actual.socks, entry.socks), actual.autoProxyEnabled == entry.autoProxyEnabled,
+                  actual.autoProxyURL == entry.autoProxyURL, Set(actual.bypass) == Set(entry.bypass) else {
+                throw Failure(message: "系统代理恢复校验失败：\(entry.service)")
+            }
+        }
+        if !entries.isEmpty { try FileManager.default.removeItem(at: Paths.proxyBackup) }
         AppLog.write("系统代理已恢复")
     }
 
@@ -106,14 +134,39 @@ enum SystemProxy {
             .filter { !$0.isEmpty && !$0.hasPrefix("*") }
     }
 
+    private static func savedEntries() throws -> [Entry] {
+        guard hasBackup else { return [] }
+        guard let entries = Store.load([Entry].self, from: Paths.proxyBackup), !entries.isEmpty else {
+            throw Failure(message: "无法读取原系统代理备份，已保留文件")
+        }
+        return entries
+    }
+
     private static func capture(_ service: String) throws -> Entry {
-        let auto = keyValues(run(["-getautoproxyurl", service]).output)
-        let bypassOutput = run(["-getproxybypassdomains", service]).output
+        let failure = Failure(message: "无法完整读取系统代理：\(service)")
+        func read(_ command: String) throws -> String {
+            let result = run([command, service])
+            guard result.ok, !result.output.isEmpty else { throw failure }
+            return result.output
+        }
+        func proxy(_ command: String) throws -> Entry.Value {
+            let output = try read(command)
+            let fields = keyValues(output)
+            guard let enabled = fields["Enabled"]?.lowercased(), ["yes", "no"].contains(enabled),
+                  fields["Server"] != nil, let raw = fields["Port"], Int(raw) != nil else { throw failure }
+            let item = value(output)
+            guard !item.enabled || (!item.server.isEmpty && item.port > 0) else { throw failure }
+            return item
+        }
+        let auto = keyValues(try read("-getautoproxyurl"))
+        guard let enabled = auto["Enabled"]?.lowercased(), ["yes", "no"].contains(enabled),
+              auto["URL"] != nil else { throw failure }
+        let bypassOutput = try read("-getproxybypassdomains")
         let bypass = bypassOutput.contains("There aren't any") ? [] : bypassOutput.split(whereSeparator: \.isNewline).map(String.init)
         return Entry(service: service,
-                     web: value(run(["-getwebproxy", service]).output),
-                     secure: value(run(["-getsecurewebproxy", service]).output),
-                     socks: value(run(["-getsocksfirewallproxy", service]).output),
+                     web: try proxy("-getwebproxy"),
+                     secure: try proxy("-getsecurewebproxy"),
+                     socks: try proxy("-getsocksfirewallproxy"),
                      autoProxyEnabled: auto["Enabled"]?.lowercased() == "yes",
                      autoProxyURL: auto["URL"].flatMap { $0 == "(null)" ? nil : $0 } ?? "",
                      bypass: bypass)
@@ -128,17 +181,17 @@ enum SystemProxy {
         }
         guard !failed.isEmpty else { return }
         AppLog.write("networksetup 需要管理员权限，改用授权方式执行 \(failed.count) 条命令")
-        let script = failed.map { ([tool] + $0).map(Shell.quote).joined(separator: " ") }.joined(separator: "; ")
+        let script = failed.map { ([tool] + $0).map(Shell.quote).joined(separator: " ") }.joined(separator: " && ")
         let escaped = script.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
         var error: NSDictionary?
-        let apple = NSAppleScript(source: "do shell script \"\(escaped)\" with administrator privileges with prompt \"KongPrism 需要修改系统代理设置。\"")
+        guard let apple = NSAppleScript(source: "do shell script \"\(escaped)\" with administrator privileges with prompt \"KongPrism 需要修改系统代理设置。\"") else { throw Failure(message: "无法创建系统代理授权脚本") }
         if Thread.isMainThread {
-            _ = apple?.executeAndReturnError(&error)
+            _ = apple.executeAndReturnError(&error)
         } else {
-            DispatchQueue.main.sync { _ = apple?.executeAndReturnError(&error) }
+            DispatchQueue.main.sync { _ = apple.executeAndReturnError(&error) }
         }
         if let error {
-            throw Failure(message: (error[NSAppleScript.errorMessage] as? String) ?? "授权失败，系统代理未修改")
+            throw Failure(message: (error[NSAppleScript.errorMessage] as? String) ?? "系统代理命令执行失败")
         }
     }
 
@@ -147,7 +200,7 @@ enum SystemProxy {
     private static func keyValues(_ text: String) -> [String: String] {
         var values: [String: String] = [:]
         for line in text.split(whereSeparator: \.isNewline) {
-            let parts = line.split(separator: ":", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
+            let parts = line.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false).map { $0.trimmingCharacters(in: .whitespaces) }
             if parts.count == 2 { values[parts[0]] = parts[1] }
         }
         return values

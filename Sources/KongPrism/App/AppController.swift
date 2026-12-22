@@ -66,6 +66,7 @@ final class AppController: ObservableObject {
     @Published private(set) var avoidedNodes: [String: Date] = [:]
     private var lastRecovery = Date.distantPast
     private var reloadTask: Task<Void, Never>?
+    private let lifecycle = ConnectionCoordinator()
     /// 0.9: whether the running config uses the battery test interval; the AI check port, if any.
     private(set) var appliedPowerSaving = false
     private(set) var aiCheckPort: Int?
@@ -142,7 +143,8 @@ final class AppController: ObservableObject {
         if TunHelper.isRunning && !(settings.connectOnLaunch && settings.wasConnected) { TunHelper.stop() }
         // A crash may have left the system proxy pointing at a port nobody serves.
         if SystemProxy.hasBackup || SystemProxy.isPointing(to: settings.mixedPort) {
-            try? SystemProxy.restore(port: settings.mixedPort)
+            do { try SystemProxy.restore(port: settings.mixedPort) }
+            catch { status = .failed("恢复系统代理失败：\(error.localizedDescription)") }
         }
         Task { coreVersion = await Shell.background { [core] in core.currentVersion } }
         if settings.connectOnLaunch && settings.wasConnected && selectedProfile != nil { connect() }
@@ -200,9 +202,17 @@ final class AppController: ObservableObject {
     }
 
     /// Called from applicationWillTerminate: put the network back the way it was.
+    func prepareForShutdown() async {
+        reloadTask?.cancel()
+        await lifecycle.close()
+    }
+
     func shutdown() {
         sampleTrafficBlocking()
-        if SystemProxy.hasBackup { try? SystemProxy.restore(port: settings.mixedPort) }
+        if SystemProxy.hasBackup {
+            do { try SystemProxy.restore(port: settings.mixedPort) }
+            catch { AppLog.write("退出时恢复系统代理失败：\(error.localizedDescription)") }
+        }
         core.stop()
         TunHelper.stop()
     }
@@ -218,7 +228,7 @@ final class AppController: ObservableObject {
 
     private func didWake() {
         // sing-box follows network changes itself; only repair a core that died while asleep.
-        if settings.wasConnected, !core.isRunning, status != .starting { connect() }
+        if settings.wasConnected, !stoppedByNetworkRule, !core.isRunning, status != .starting { connect() }
         exitFetchedAt = nil
         pullFromICloud()
         Task {
@@ -236,21 +246,42 @@ final class AppController: ObservableObject {
             disconnect()
             return
         }
-        Task {
-            guard await OtherClients.resolveBeforeConnecting() else { return }
-            connect()
-        }
+        requestStart(checkClients: true)
     }
 
     func connect() {
         guard status != .starting else { return }
-        // Connecting with no node would send everything direct and look "connected" while foreign sites fail.
+        requestStart()
+    }
+
+    private func requestStart(checkClients: Bool = false, reloading: Bool = false, delay: UInt64 = 0) {
+        guard !lifecycle.isClosing else { return }
+        reloadTask?.cancel()
+        status = .starting
+        if delay == 0 { restartAttempts = 0 }
+        lifecycle.replace { [self] in
+            if delay > 0 {
+                do { try await Task.sleep(nanoseconds: delay) } catch { return }
+            }
+            if checkClients {
+                let proceed = await OtherClients.resolveBeforeConnecting()
+                guard !Task.isCancelled else { return }
+                if !proceed {
+                    await stopSession()
+                    return
+                }
+            }
+            if reloading { await sampleTraffic(force: true) }
+            guard !Task.isCancelled else { return }
+            await startSession(reloading: reloading)
+        }
+    }
+
+    private func startSession(reloading: Bool) async {
         if let reason = missingNodesReason {
-            fail(reason)
+            await stopSession(reason)
             return
         }
-        status = .starting
-        restartAttempts = 0
         let nodes = activeNodes()
         let backup = backupNodes()
         var options = settings.coreOptions
@@ -263,7 +294,7 @@ final class AppController: ObservableObject {
         let tunAPIOffset = settings.tunMode ? 2 : 0
         options.apiPort = settings.apiPort + tunAPIOffset
         let checkPort = options.apiPort + 1
-        options.aiCheckPort = settings.aiExitCheck && checkPort != settings.mixedPort && CoreManager.isPortFree(checkPort) ? checkPort : nil
+        options.aiCheckPort = settings.aiExitCheck && checkPort != settings.mixedPort && (aiCheckPort == checkPort || CoreManager.isPortFree(checkPort)) ? checkPort : nil
         aiCheckPort = options.aiCheckPort
         let tun = settings.tunMode
         // In enhanced mode the TUN interface carries the traffic; the system proxy stays untouched.
@@ -272,174 +303,161 @@ final class AppController: ObservableObject {
         let apiPort = options.apiPort
         let core = core
         if tun && !TunHelper.isInstalled {
-            fail("增强模式还没有安装辅助程序：请在 设置 › 网络 里重新打开“增强模式”")
+            await stopSession("增强模式还没有安装辅助程序：请在 设置 › 网络 里重新打开“增强模式”")
             return
         }
-        Task {
-            let outcome: Result<CoreManager.Prepared, Error> = await Shell.background {
-                Result {
-                    core.stop()
-                    core.tunMode = tun
-                    if tun {
-                        if SystemProxy.hasBackup { try? SystemProxy.restore(port: port) }
-                        try core.syncTunCoreIfNeeded()
-                    }
-                    try core.freePort(port, label: "代理端口")
-                    try core.freePort(apiPort, label: "控制端口")
-                    let prepared = try core.prepare(nodes: nodes, backupNodes: backup, options: options)
-                    try core.start()
-                    return prepared
+        let leavingTun = core.tunMode && !tun
+        let ports = [port, apiPort] + (options.aiCheckPort.map { [$0] } ?? [])
+        let control = ClashAPI(port: apiPort, secret: settings.apiSecret)
+        let outcome: Result<CoreManager.Prepared, Error> = await Shell.background {
+            Result {
+                try core.stopChecked()
+                core.tunMode = tun
+                if !setProxy && SystemProxy.hasBackup { try SystemProxy.restore(port: port) }
+                if tun { try core.syncTunCoreIfNeeded() }
+                if reloading || leavingTun {
+                    let waited = CoreManager.waitForPorts(ports, seconds: leavingTun ? 40 : 5)
+                    if waited > 0.5 { AppLog.write("等待端口释放 \(String(format: "%.1f", waited)) 秒") }
                 }
+                try core.freePort(port, label: "代理端口")
+                try core.freePort(apiPort, label: "控制端口")
+                let prepared = try core.prepare(nodes: nodes, backupNodes: backup, options: options)
+                if !prepared.built.nodeTags.isEmpty { try core.start() }
+                return prepared
             }
-            switch outcome {
-            case .failure(let error):
-                fail(error.localizedDescription)
-                return
-            case .success(let prepared):
-                droppedNodes = prepared.dropped
-                loadedNodeCount = nodes.count + backup.count
-                configNodeCount = prepared.built.nodeTags.count
-                nodeProtocols = prepared.built.nodeProtocols
-                backupTags = prepared.built.backupTags
-                switchedToBackup = false
-                if prepared.built.nodeTags.isEmpty {
-                    core.stop()
-                    fail(nodes.isEmpty ? "读不到订阅的节点文件，请在 设置 › 订阅 里右键“立即更新”"
-                                       : "订阅的 \(nodes.count) 个节点都没能放进配置（被内核拒绝 \(prepared.dropped.count) 个）。请用“诊断连接”复制报告")
-                    return
-                }
-            }
-            guard await api.waitUntilReady() else {
-                core.stop()
-                fail("内核启动后没有响应，请查看日志（设置 › 关于 › 打开日志）")
+        }
+        guard !Task.isCancelled else { return }
+        switch outcome {
+        case .failure(let error):
+            await stopSession(error.localizedDescription)
+            return
+        case .success(let prepared):
+            droppedNodes = prepared.dropped
+            loadedNodeCount = nodes.count + backup.count
+            configNodeCount = prepared.built.nodeTags.count
+            nodeProtocols = prepared.built.nodeProtocols
+            backupTags = prepared.built.backupTags
+            switchedToBackup = false
+            if prepared.built.nodeTags.isEmpty {
+                await stopSession(nodes.isEmpty ? "读不到订阅的节点文件，请更新订阅" : "配置没有可用节点，请查看诊断报告")
                 return
             }
-            if setProxy {
-                let proxyResult: Result<Void, Error> = await Shell.background { Result { try SystemProxy.enable(port: port) } }
-                if case .failure(let error) = proxyResult {
-                    AppLog.write("设置系统代理失败：\(error.localizedDescription)")
-                    core.stop()
-                    fail("设置系统代理失败：\(error.localizedDescription)")
-                    return
-                }
-            }
-            status = .running
-            // Enhanced mode switched while this start was under way: start again in the right mode.
-            if core.tunMode != settings.tunMode {
-                AppLog.write("启动期间切换了增强模式，重新启动内核")
-                reloadIfRunning(immediately: true)
-            }
-            settings.wasConnected = true
-            stats.coreRestarted()
-            exitFetchedAt = nil
-            nodeNotice = nil
-            updateSpeedMonitor()
-            await refreshSnapshot()
-            // The core remembers the last choice; "直连" may be left over from a time without nodes.
-            if snapshot.groups[Groups.select]?.now == Groups.direct, !settings.userChoseDirect, snapshot.groups[Groups.auto] != nil {
-                select(Groups.auto, in: Groups.select)
-            }
+        }
+        let ready = await control.waitUntilReady()
+        guard !Task.isCancelled else { return }
+        guard ready && core.isRunning else {
+            await stopSession("内核启动后没有响应，请查看日志（设置 › 关于 › 打开日志）")
+            return
+        }
+        if setProxy {
+            guard await enableProxy(port) else { return }
+        }
+        guard !Task.isCancelled else { return }
+        guard core.isRunning else {
+            await stopSession("设置代理期间内核已退出")
+            return
+        }
+        status = .running
+        // Enhanced mode switched while this start was under way: start again in the right mode.
+        if core.tunMode != settings.tunMode {
+            AppLog.write("启动期间切换了增强模式，重新启动内核")
+            reloadIfRunning(immediately: true)
+        }
+        settings.wasConnected = true
+        stats.coreRestarted()
+        exitFetchedAt = nil
+        nodeNotice = nil
+        updateSpeedMonitor()
+        await refreshSnapshot()
+        guard !Task.isCancelled else { return }
+        // The core remembers the last choice; "直连" may be left over from a time without nodes.
+        if snapshot.groups[Groups.select]?.now == Groups.direct, !settings.userChoseDirect, snapshot.groups[Groups.auto] != nil {
+            select(Groups.auto, in: Groups.select)
         }
     }
 
     func disconnect(keepWasConnected: Bool = false) {
-        if !keepWasConnected { settings.wasConnected = false }
+        guard !lifecycle.isClosing else { return }
+        reloadTask?.cancel()
+        if !keepWasConnected {
+            settings.wasConnected = false
+            stoppedByNetworkRule = false
+        }
         status = .stopped
-        exitInfo = nil
-        nodeNotice = nil
         updateSpeedMonitor()
+        lifecycle.replace { [self] in
+            await sampleTraffic(force: true)
+            guard !Task.isCancelled else { return }
+            await stopSession()
+        }
+    }
+
+    private func stopSession(_ failure: String? = nil) async {
         let port = settings.mixedPort
         let core = core
-        Task {
-            await sampleTraffic(force: true)
-            await Shell.background {
-                if SystemProxy.hasBackup { try? SystemProxy.restore(port: port) }
-                core.stop()
+        let errors = await Shell.background { () -> [String] in
+            var issues = [String]()
+            if SystemProxy.hasBackup {
+                do { try SystemProxy.restore(port: port) }
+                catch { issues.append("系统代理恢复失败，已保留备份：\(error.localizedDescription)") }
             }
+            do { try core.stopChecked() }
+            catch { issues.append(error.localizedDescription) }
+            return issues
         }
+        guard !Task.isCancelled else { return }
+        exitInfo = nil
+        nodeNotice = nil
+        aiCheckPort = nil
+        let message = ([failure].compactMap { $0 } + errors).joined(separator: "；")
+        status = message.isEmpty ? .stopped : .failed(message)
+        if !message.isEmpty { AppLog.write("连接失败：\(message)") }
+        updateSpeedMonitor()
     }
 
-    /// Rebuilds the config and restarts sing-box (after a subscription or setting change).
-    /// Points the system proxy at KongPrism again (another client may have changed it).
+    private func enableProxy(_ port: Int) async -> Bool {
+        let result: Result<Void, Error> = await Shell.background { Result { try SystemProxy.enable(port: port) } }
+        guard !Task.isCancelled else { return false }
+        if case .failure(let error) = result {
+            await stopSession("设置系统代理失败：\(error.localizedDescription)")
+            return false
+        }
+        return true
+    }
+
     func reapplySystemProxy() {
-        guard status.isRunning else { return }
-        let port = settings.mixedPort
-        Task {
-            let result: Result<Void, Error> = await Shell.background { Result { try SystemProxy.enable(port: port) } }
-            if case .failure(let error) = result { fail("设置系统代理失败：\(error.localizedDescription)") }
-        }
+        guard status.isRunning, !core.tunMode else { return }
+        lifecycle.replace { [self] in _ = await enableProxy(settings.mixedPort) }
     }
 
-    /// Restarts the core with the current settings. Changes made within 1.2 seconds of each other
-    /// are applied with one restart (each restart drops every connection for a moment).
     func reloadIfRunning(immediately: Bool = false) {
         guard status.isRunning || status == .starting else { return }
         reloadTask?.cancel()
         reloadTask = Task {
-            if !immediately {
-                try? await Task.sleep(nanoseconds: 1_200_000_000)
-                if Task.isCancelled { return }
-            }
-            // Never two starts at once (overlapping enhanced-mode starts left a stray root core, CI):
-            // wait for a start in progress to finish first.
-            for _ in 0..<100 where status == .starting {
-                try? await Task.sleep(nanoseconds: 150_000_000)
-                if Task.isCancelled { return }
-            }
-            guard status.isRunning else { return }
+            do {
+                if !immediately { try await Task.sleep(nanoseconds: 1_200_000_000) }
+                while status == .starting { try await Task.sleep(nanoseconds: 150_000_000) }
+            } catch { return }
+            guard !Task.isCancelled, status.isRunning else { return }
             reloadTask = nil
-            let core = core
-            let started = Date()
-            let port = settings.mixedPort
-            let next = settings.apiPort + (settings.tunMode ? 2 : 0)
-            let ports: [Int] = [settings.mixedPort, next] + (settings.aiExitCheck ? [next + 1] : [Int]())
-            // Switching to enhanced mode: the TUN interface replaces the system proxy.
-            let restoreProxy = settings.tunMode
-            // Leaving enhanced mode: the root core's ports stay unbindable for several seconds after it exits (CI).
-            let leavingTun = core.tunMode && !settings.tunMode
-            await sampleTraffic(force: true)
-            status = .stopped
-            await Shell.background {
-                core.stop()
-                if restoreProxy, SystemProxy.hasBackup { try? SystemProxy.restore(port: port) }
-                // The stopped core's ports can stay taken for a moment (root core in particular).
-                let waited = CoreManager.waitForPorts(ports, seconds: leavingTun ? 40 : 5)
-                if waited > 0.5 { AppLog.write("等待端口释放 \(String(format: "%.1f", waited)) 秒") }
-            }
-            connect()
-            AppLog.write("内核重载（停止用时 \(Int(Date().timeIntervalSince(started) * 1000)) ms）")
+            requestStart(reloading: true)
         }
     }
 
-    private func fail(_ message: String) {
-        AppLog.write("连接失败：\(message)")
-        status = .failed(message)
-        updateSpeedMonitor()
-    }
-
-    /// The enhanced-mode core runs as root, outside KongPrism's process; notice when it is gone.
     func verifyCoreAlive() {
         guard status.isRunning, !core.isRunning else { return }
-        fail(settings.tunMode ? "增强模式的内核已退出，请重新开启代理" : "内核已退出，请重新开启代理")
+        coreExited(-1)
     }
 
     private func coreExited(_ code: Int32) {
-        guard status.isRunning else { return }
+        guard status.isRunning, !core.isRunning, !lifecycle.isClosing else { return }
         restartAttempts += 1
         if restartAttempts <= 3 {
             AppLog.write("第 \(restartAttempts) 次自动重启内核")
-            let core = core
-            let delay = UInt64(restartAttempts) * 1_000_000_000
-            Task {
-                try? await Task.sleep(nanoseconds: delay)
-                let result: Result<Void, Error> = await Shell.background { Result { try core.start() } }
-                if case .failure(let error) = result { fail(error.localizedDescription) }
-            }
+            requestStart(delay: UInt64(restartAttempts) * 1_000_000_000)
         } else {
-            // Do not leave the Mac pointing at a dead proxy.
-            let port = settings.mixedPort
-            Task { await Shell.background { try? SystemProxy.restore(port: port) } }
-            fail("内核反复退出（状态 \(code)），已恢复系统代理。详情见日志。")
+            status = .starting
+            lifecycle.replace { [self] in await stopSession("内核反复退出（状态 \(code)），请查看日志") }
         }
     }
 

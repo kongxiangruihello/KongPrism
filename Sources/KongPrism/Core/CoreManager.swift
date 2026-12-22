@@ -19,7 +19,11 @@ final class CoreManager: @unchecked Sendable {
     private var process: Process?
     private var stopping = false
     /// Enhanced mode: the core runs as root through TunHelper instead of as a child process.
-    var tunMode = false
+    private var enhanced = false
+    var tunMode: Bool {
+        get { lock.lock(); defer { lock.unlock() }; return enhanced }
+        set { lock.lock(); enhanced = newValue; lock.unlock() }
+    }
     private let lock = NSLock()
     /// Called on the main queue when sing-box exits without being asked to.
     var onUnexpectedExit: ((Int32) -> Void)?
@@ -138,9 +142,11 @@ final class CoreManager: @unchecked Sendable {
             guard let self else { return }
             self.lock.lock()
             let expected = self.stopping || self.process !== finished
-            if self.process === finished { self.process = nil }
+            if self.process === finished {
+                self.process = nil
+                try? FileManager.default.removeItem(at: Paths.pidFile)
+            }
             self.lock.unlock()
-            try? FileManager.default.removeItem(at: Paths.pidFile)
             if !expected {
                 let status = finished.terminationStatus
                 AppLog.write("sing-box 意外退出，状态 \(status)")
@@ -154,6 +160,13 @@ final class CoreManager: @unchecked Sendable {
         try process.run()
         try? String(process.processIdentifier).write(to: Paths.pidFile, atomically: true, encoding: .utf8)
         AppLog.write("sing-box 已启动（\(binary.path)，PID \(process.processIdentifier)）")
+    }
+
+    func stopChecked() throws {
+        stop()
+        if TunHelper.isRunning {
+            throw CoreError("增强模式内核仍在运行，请检查辅助程序并重试")
+        }
     }
 
     /// Stops sing-box: SIGTERM, then SIGKILL after two seconds.

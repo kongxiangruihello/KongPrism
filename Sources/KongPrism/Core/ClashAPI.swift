@@ -58,7 +58,7 @@ struct ClashAPI {
     /// Waits up to `seconds` for the controller to answer.
     func waitUntilReady(seconds: Double = 5) async -> Bool {
         let deadline = Date().addingTimeInterval(seconds)
-        while Date() < deadline {
+        while !Task.isCancelled, Date() < deadline {
             if await isReady() { return true }
             try? await Task.sleep(nanoseconds: 100_000_000)
         }
