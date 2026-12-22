@@ -307,7 +307,8 @@ final class AppController: ObservableObject {
             return
         }
         let leavingTun = core.tunMode && !tun
-        let ports = [port, apiPort] + (options.aiCheckPort.map { [$0] } ?? [])
+        var ports: [Int] = [port, apiPort]
+        if let aiPort = options.aiCheckPort { ports.append(aiPort) }
         let control = ClashAPI(port: apiPort, secret: settings.apiSecret)
         let outcome: Result<CoreManager.Prepared, Error> = await Shell.background {
             Result {
