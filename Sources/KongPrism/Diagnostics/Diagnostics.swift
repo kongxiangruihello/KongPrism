@@ -8,6 +8,13 @@ enum Diagnostics {
     struct Line {
         let ok: Bool?
         let text: String
+        let finding: DiagnosticFinding
+
+        init(_ check: DiagnosticFinding.Check = .other, ok: Bool?, text: String) {
+            self.ok = ok
+            self.text = text
+            self.finding = DiagnosticFinding(check, ok)
+        }
     }
 
     static let otherClients = ["kongbabel", "clash", "verge", "mihomo", "v2ray", "shadowrocket", "surge", "hiddify", "sing-box",
@@ -20,16 +27,22 @@ enum Diagnostics {
         let port = settings.mixedPort
 
         if let available = controller.networkAvailable {
-            lines.append(Line(ok: available, text: available
+            lines.append(Line(.network, ok: available, text: available
                 ? "系统网络路径可用（\(controller.networkLink ?? "未识别接口")），外部访问结果见下方测试"
                 : "系统网络已断开，请先检查 Wi-Fi 或网线，再测试节点"))
         } else {
-            lines.append(Line(ok: nil, text: "正在识别系统网络路径"))
+            lines.append(Line(.network, ok: nil, text: "正在识别系统网络路径"))
         }
 
         // 1. Core
         let running = controller.core.isRunning
-        lines.append(Line(ok: running, text: running ? "内核正在运行（sing-box \(controller.coreVersion ?? "?")）" : "内核没有运行：\(statusText(controller.status))"))
+        let expected: Bool
+        switch controller.status {
+        case .running, .failed: expected = true
+        case .stopped, .starting: expected = false
+        }
+        lines.append(Line(.engine, ok: DiagnosticFinding.engine(running: running, expected: expected),
+                          text: running ? "内核正在运行（sing-box \(controller.coreVersion ?? "?")）" : "内核没有运行：\(statusText(controller.status))"))
 
         lines.append(Line(ok: nil, text: Secrets.storageDescription))
 
@@ -38,7 +51,7 @@ enum Diagnostics {
         if CrashRecords.lastRunEndedAbnormally || !crashes.isEmpty {
             var text = CrashRecords.lastRunEndedAbnormally ? "上次 KongPrism 没有正常退出" : "近 14 天有崩溃记录"
             if !crashes.isEmpty { text += "；崩溃记录：" + crashes.prefix(3).map(\.lastPathComponent).joined(separator: "、") + "（已附在问题报告里）" }
-            lines.append(Line(ok: nil, text: text))
+            lines.append(Line(.history, ok: nil, text: text))
         }
 
         // 2. Other proxy clients
@@ -48,24 +61,28 @@ enum Diagnostics {
             return app.localizedName ?? id
         }
         if others.isEmpty {
-            lines.append(Line(ok: true, text: "没有发现其他代理软件在运行"))
+            lines.append(Line(.conflict, ok: true, text: "没有发现其他代理软件在运行"))
         } else {
-            lines.append(Line(ok: false, text: "其他代理软件正在运行：\(others.joined(separator: "、"))。它们可能改回系统代理或用 TUN 接管全部流量，请先退出"))
+            lines.append(Line(.conflict, ok: false, text: "其他代理软件正在运行：\(others.joined(separator: "、"))。它们可能改回系统代理或用 TUN 接管全部流量，请先退出"))
         }
 
         // 3. System proxy
         let current = systemProxyDescription()
         if settings.tunMode {
-            lines.append(Line(ok: nil, text: "增强模式不使用系统代理。当前系统代理：\(current)"))
+            lines.append(Line(.system, ok: nil, text: "增强模式不使用系统代理。当前系统代理：\(current)"))
         } else if !settings.setSystemProxy {
-            lines.append(Line(ok: nil, text: "未让 KongPrism 设置系统代理（设置 › 网络）。当前系统代理：\(current)"))
+            lines.append(Line(.system, ok: nil, text: "未让 KongPrism 设置系统代理（设置 › 网络）。当前系统代理：\(current)"))
+        } else if !running {
+            let stale = controller.status == .stopped && SystemProxy.isPointing(to: port)
+            lines.append(Line(.system, ok: stale ? false : nil,
+                              text: stale ? "代理已关闭，但系统仍指向本机代理端口，请检查网络设置" : "内核未运行，当前系统代理：\(current)"))
         } else if SystemProxy.isPointing(to: port) {
-            lines.append(Line(ok: true, text: "系统代理指向 KongPrism（127.0.0.1:\(port)）"))
+            lines.append(Line(.system, ok: true, text: "系统代理指向 KongPrism（127.0.0.1:\(port)）"))
         } else {
-            lines.append(Line(ok: false, text: "系统代理没有指向 KongPrism，当前是：\(current)"))
+            lines.append(Line(.system, ok: false, text: "系统代理没有指向 KongPrism，当前是：\(current)"))
         }
         if !settings.tunMode, await Shell.background({ hasTunDefaultRoute() }) {
-            lines.append(Line(ok: false, text: "发现有 TUN 网卡接管默认路由（通常是另一个代理软件的增强/TUN 模式）"))
+            lines.append(Line(.system, ok: false, text: "发现有 TUN 网卡接管默认路由（通常是另一个代理软件的增强/TUN 模式）"))
         }
 
         // 4. Subscription
@@ -75,42 +92,46 @@ enum Diagnostics {
             if let date = profile.updatedAt { text += "，更新于 \(date.formatted(date: .abbreviated, time: .shortened))" }
             if profile.skipped > 0 { text += "，跳过 \(profile.skipped) 个不支持的" }
             if let host = profile.url.flatMap({ URL(string: $0)?.host }) { text += "，订阅域名 \(host)" }
-            lines.append(Line(ok: profile.nodeCount > 0, text: text))
+            lines.append(Line(.profiles, ok: profile.nodeCount > 0, text: text))
             if let error = profile.lastError {
                 let when = profile.lastErrorAt.map { $0.formatted(date: Calendar.current.isDateInToday($0) ? .omitted : .abbreviated, time: .shortened) + " " } ?? ""
-                lines.append(Line(ok: false, text: "\(when)更新失败：\(error)"))
+                lines.append(Line(.profiles, ok: false, text: "\(when)更新失败：\(error)"))
             }
             if let until = profile.pausedUntil, until > Date() {
-                lines.append(Line(ok: nil, text: "订阅服务器上次拒绝了请求，自动更新暂停到 \(until.formatted(date: .omitted, time: .shortened))（手动“立即更新”不受影响）"))
+                lines.append(Line(.profiles, ok: nil, text: "订阅服务器上次拒绝了请求，自动更新暂停到 \(until.formatted(date: .omitted, time: .shortened))（手动“立即更新”不受影响）"))
             }
-            if let usage = profile.usage { lines.append(Line(ok: usage.warning() == nil ? nil : false, text: "用量：\(usage.summary)")) }
+            if let usage = profile.usage { lines.append(Line(.profiles, ok: usage.warning() == nil ? nil : false, text: "用量：\(usage.summary)")) }
             let plan = SessionNodes(profiles: controller.profiles, selected: profile, merging: settings.mergeAllProfiles, backupID: nil)
             let stored = await Shell.background { plan.load(using: SubscriptionState<ProxyNode>()).primary }
             let informational = stored.filter { NodeFilter.isInformational($0.name) }
             let sample = stored.prefix(6).map { "\($0.name)（\($0.protocolLabel)）" }.joined(separator: "、")
-            lines.append(Line(ok: stored.isEmpty ? false : nil,
+            lines.append(Line(.profiles, ok: stored.isEmpty ? false : nil,
                               text: "节点文件：\(stored.count) 个，其中信息条目 \(informational.count) 个；前几个：\(sample.isEmpty ? "无" : sample)"))
             if running {
-                lines.append(Line(ok: controller.configNodeCount > 0,
+                lines.append(Line(.profiles, ok: controller.configNodeCount > 0,
                                   text: "内核配置：载入 \(controller.loadedNodeCount) 个，放进配置 \(controller.configNodeCount) 个，被内核拒绝 \(controller.droppedNodes.count) 个"))
             }
         } else {
-            lines.append(Line(ok: false, text: "还没有订阅"))
+            lines.append(Line(.profiles, ok: false, text: "还没有订阅"))
         }
 
+        if controller.networkAvailable == false {
+            lines.append(Line(.network, ok: nil, text: "网络已断开，已跳过外部网站、出口和节点测速"))
+            return lines
+        }
         guard !Task.isCancelled else { return lines }
         progress("测试直连和代理访问")
         let direct = await probe("https://www.baidu.com", route: .direct)
-        lines.append(Line(ok: direct.ok, text: "不经代理访问百度：\(direct.text)"))
+        lines.append(Line(.direct, ok: direct.ok, text: "不经代理访问百度：\(direct.text)"))
 
         guard running, !Task.isCancelled else { return lines }
 
         // 5. Through KongPrism
         let domestic = await probe("https://www.baidu.com", route: .viaProxy(port: port))
-        lines.append(Line(ok: domestic.ok, text: "经 KongPrism 访问百度（应直连）：\(domestic.text)"))
+        lines.append(Line(.domestic, ok: domestic.ok, text: "经 KongPrism 访问百度（应直连）：\(domestic.text)"))
         // www.google.com is blocked for direct connections; gstatic is not, so it would prove nothing.
         let foreign = await probe("https://www.google.com/generate_204", route: .viaProxy(port: port))
-        lines.append(Line(ok: foreign.ok, text: "经 KongPrism 访问 Google（走节点）：\(foreign.text)"))
+        lines.append(Line(.foreign, ok: foreign.ok, text: "经 KongPrism 访问 Google（走节点）：\(foreign.text)"))
 
         guard !Task.isCancelled else { return lines }
         progress("核对节点选择和响应时间")
@@ -118,8 +139,8 @@ enum Diagnostics {
         let snapshot = controller.snapshot
         if let now = snapshot.groups[Groups.select]?.now {
             let detail = snapshot.groups[now]?.now.map { "\(now) → \($0)" } ?? now
-            lines.append(Line(ok: now == Groups.direct ? false : nil,
-                              text: now == Groups.direct ? "当前节点：直连（国外网站不会走代理）" : "当前节点：\(detail)"))
+            lines.append(Line(.nodes, ok: nil,
+                              text: now == Groups.direct ? "当前节点：直连，请确认是否符合预期" : "当前节点：\(detail)"))
         }
         let total = snapshot.groups[Groups.auto]?.all.count ?? 0
         if total > 0, let delays = try? await controller.api.testGroup(Groups.auto, url: settings.testURL, timeoutMs: 5000) {
@@ -145,19 +166,19 @@ enum Diagnostics {
             if let best { text += "，最快 \(best.key) \(best.value) ms" }
             text += outsideNote
             if alive.isEmpty { text += "。全部不通：订阅可能过期，或节点协议转换有问题（把本报告发给开发者）" }
-            lines.append(Line(ok: !alive.isEmpty, text: text))
+            lines.append(Line(.nodes, ok: !alive.isEmpty, text: text))
         } else if total == 0 {
-            lines.append(Line(ok: nil, text: "未取得自动选择组的节点，无法确认该组可用性"))
+            lines.append(Line(.nodes, ok: nil, text: "未取得自动选择组的节点，无法确认该组可用性"))
         } else {
-            lines.append(Line(ok: false, text: "内核测速接口未返回有效结果，请稍后重试。当前无法判断节点是否可用"))
+            lines.append(Line(.nodes, ok: false, text: "内核测速接口未返回有效结果，请稍后重试。当前无法判断节点是否可用"))
         }
         if !controller.droppedNodes.isEmpty {
-            lines.append(Line(ok: nil, text: "被内核跳过的节点：\(controller.droppedNodes.prefix(5).joined(separator: "、"))\(controller.droppedNodes.count > 5 ? " 等 \(controller.droppedNodes.count) 个" : "")"))
+            lines.append(Line(.nodes, ok: nil, text: "被内核跳过的节点：\(controller.droppedNodes.prefix(5).joined(separator: "、"))\(controller.droppedNodes.count > 5 ? " 等 \(controller.droppedNodes.count) 个" : "")"))
         }
 
         let avoided = controller.avoidedNodes.filter { $0.value > Date() }
         if !avoided.isEmpty {
-            lines.append(Line(ok: nil, text: "自动选择正在避开：\(avoided.keys.sorted().joined(separator: "、"))（近 15 分钟连不上 5 次以上，1 小时后恢复）"))
+            lines.append(Line(.nodes, ok: nil, text: "自动选择正在避开：\(avoided.keys.sorted().joined(separator: "、"))（近 15 分钟连不上 5 次以上，1 小时后恢复）"))
         }
         guard !Task.isCancelled else { return lines }
         progress("查询出口和服务分流")
@@ -165,9 +186,9 @@ enum Diagnostics {
         if let exit = mainExit {
             var text = "出口：" + exit.summary
             if let mismatch = controller.exitMismatch(for: exit) { text += "；\(mismatch)（仅供参考）" }
-            lines.append(Line(ok: nil, text: text))
+            lines.append(Line(.exit, ok: nil, text: text))
         } else {
-            lines.append(Line(ok: false, text: "出口查询失败（ipinfo.io、ipapi.co、api.ip.sb 都没有回应）"))
+            lines.append(Line(.exit, ok: false, text: "出口查询失败（ipinfo.io、ipapi.co、api.ip.sb 都没有回应）"))
         }
         // 0.9: where AI traffic exits (its own route when 按服务分流 sets one), and whether ChatGPT / Claude serve that region.
         let aiExit: ExitInfo?
@@ -182,19 +203,19 @@ enum Diagnostics {
             if supported == false {
                 text += "。ChatGPT、Claude 不在这个地区提供服务（OpenAI / Anthropic 公开的支持名单里没有），会提示地区不可用：请在 设置 › 分流 › 按服务分流 里把 AI 服务换成其他地区"
             }
-            lines.append(Line(ok: supported == false ? false : nil, text: text))
+            lines.append(Line(.services, ok: supported == false ? false : nil, text: text))
         } else if controller.aiCheckPort != nil {
-            lines.append(Line(ok: false, text: "AI 服务出口查询失败"))
+            lines.append(Line(.services, ok: false, text: "AI 服务出口查询失败"))
         }
         guard !Task.isCancelled else { return lines }
         progress("检查常用网站与近期日志")
         for result in await SiteCheck.run(controller: controller) {
-            lines.append(Line(ok: result.ok ? nil : false, text: "体检 " + result.line))
+            lines.append(Line(.sites, ok: result.ok ? nil : false, text: "体检 " + result.line))
         }
 
         // 7. Recent core errors
         if settings.tunMode {
-            lines.append(Line(ok: TunHelper.isInstalled ? nil : false,
+            lines.append(Line(.system, ok: TunHelper.isInstalled ? nil : false,
                               text: TunHelper.isInstalled ? "增强模式（TUN）已开启" : "增强模式已开启，但辅助程序没有安装"))
         }
         guard !Task.isCancelled else { return lines }
@@ -222,15 +243,15 @@ enum Diagnostics {
                 } else if resolved(Groups.select) == worst.node, snapshot.groups[Groups.select]?.now == worst.node {
                     text += "。这是你手选的节点，可以换一个或改回“自动选择”"
                 }
-                lines.append(Line(ok: worst.count >= 10 ? false : nil, text: text))
+                lines.append(Line(.history, ok: worst.count >= 10 ? false : nil, text: text))
             }
             if stats.directFailures > 0 {
-                lines.append(Line(ok: nil, text: "另有 \(stats.directFailures) 次直连失败（国内网站或局域网本身连不上，与节点无关）"))
+                lines.append(Line(.history, ok: nil, text: "另有 \(stats.directFailures) 次直连失败（国内网站或局域网本身连不上，与节点无关）"))
             }
             if stats.networkDown > 0 {
-                lines.append(Line(ok: nil, text: "另有 \(stats.networkDown) 条是网络暂时不可用时的报错（睡眠、唤醒或切换 Wi-Fi 时常见，不是节点问题）"))
+                lines.append(Line(.history, ok: nil, text: "另有 \(stats.networkDown) 条是网络暂时不可用时的报错（睡眠、唤醒或切换 Wi-Fi 时常见，不是节点问题）"))
             }
-            for line in recentErrors { lines.append(Line(ok: nil, text: "内核日志：" + LogAnonymizer.anonymize(CheckError.readable(line)))) }
+            for line in recentErrors { lines.append(Line(.history, ok: nil, text: "内核日志：" + LogAnonymizer.anonymize(CheckError.readable(line)))) }
         }
         return lines
     }

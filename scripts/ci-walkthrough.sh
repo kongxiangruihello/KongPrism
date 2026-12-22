@@ -411,6 +411,8 @@ link diagnostic-test/cancel
 wait_for 10 grep -q "已取消诊断" "$SUPPORT/logs/app.log"
 link diagnostic-test/retry
 wait_for 80 grep -Eq "诊断窗口检查完成，结果数 [1-9][0-9]+" "$SUPPORT/logs/app.log"
+link diagnostic-test/summary
+wait_for 10 grep -q "诊断摘要仅含分类及计数" "$SUPPORT/logs/app.log"
 shot diagnostics
 link diagnostic-test/close
 echo "✅ 诊断窗口取消后可重新完成检查"

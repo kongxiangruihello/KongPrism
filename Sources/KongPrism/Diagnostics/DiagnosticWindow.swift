@@ -11,7 +11,7 @@ final class DiagnosticWindow: NSObject, NSWindowDelegate {
     func present(_ controller: AppController) {
         if window == nil {
             let model = DiagnosticReport(controller)
-            let host = NSHostingController(rootView: DiagnosticView(report: model))
+            let host = NSHostingController(rootView: DiagnosticView(report: model, controller: controller))
             let panel = NSWindow(contentViewController: host)
             panel.title = "KongPrism · 连接诊断"
             panel.styleMask = [.titled, .closable, .miniaturizable, .resizable]
@@ -37,6 +37,14 @@ final class DiagnosticWindow: NSObject, NSWindowDelegate {
             report?.cancel()
             if report?.phase == nil && window != nil { AppLog.write("已取消诊断") }
         case "retry": report?.start()
+        case "summary":
+            guard let report, !report.lines.isEmpty else { return }
+            let text = report.summary
+            if text.contains("本机网络"), text.contains("代理内核"), text.contains("常用网站"),
+               !text.contains("CI-"), !text.contains("127.0.0.1"), !text.contains("://"),
+               !text.contains("google.com"), !text.contains("ci-password") {
+                AppLog.write("诊断摘要仅含分类及计数")
+            }
         case "close": window?.close()
         default: break
         }
@@ -49,19 +57,59 @@ final class DiagnosticWindow: NSObject, NSWindowDelegate {
     }
 }
 
+private struct DiagnosticContext: Equatable {
+    let status: AppController.Status
+    let network: NetworkFingerprint?
+    let available: Bool?
+    let link: String?
+    let mode: String
+    let tunnel: Bool
+    let port: Int
+    let profile: UUID?
+    let merged: Bool
+    let node: String?
+
+    @MainActor init(_ controller: AppController) {
+        status = controller.status
+        network = controller.networkCurrent
+        available = controller.networkAvailable
+        link = controller.networkLink
+        mode = controller.settings.mode
+        tunnel = controller.settings.tunMode
+        port = controller.settings.mixedPort
+        profile = controller.selectedProfile?.id
+        merged = controller.settings.mergeAllProfiles
+        node = controller.snapshot.groups[Groups.select]?.now
+    }
+}
+
 @MainActor
 private final class DiagnosticReport: ObservableObject {
     let controller: AppController
     @Published var lines = [Diagnostics.Line]()
     @Published var phase: String?
-    @Published var copied = false
+    @Published var feedback = ""
+    @Published var stale = false
+    private var context: DiagnosticContext?
+    private var findings: [DiagnosticFinding] { lines.map(\.finding) }
+    var summary: String { DiagnosticFinding.summary(findings) }
+    var advice: String? { DiagnosticFinding.advice(findings) }
+
+    func checkContext() {
+        guard let context, !stale, context != DiagnosticContext(controller) else { return }
+        stale = true
+        feedback = ""
+        if phase != nil { cancel() }
+    }
     private var task: Task<Void, Never>?
 
     init(_ controller: AppController) { self.controller = controller }
 
     func start() {
         guard task == nil else { return }
-        copied = false
+        context = DiagnosticContext(controller)
+        stale = false
+        feedback = ""
         lines = []
         phase = "准备检查"
         task = Task { [weak self, controller] in
@@ -69,6 +117,8 @@ private final class DiagnosticReport: ObservableObject {
                 if !Task.isCancelled { self?.phase = stage }
             }
             guard !Task.isCancelled, let self else { return }
+            checkContext()
+            guard !stale else { return }
             if URLActions.ciActions { AppLog.write("诊断窗口检查完成，结果数 \(results.count)") }
             lines = results
             phase = nil
@@ -82,16 +132,25 @@ private final class DiagnosticReport: ObservableObject {
         phase = nil
     }
 
-    func copy() {
+    func copy(full: Bool) {
+        checkContext()
+        guard !stale, !lines.isEmpty else { return }
+        let text = full ? fullReport() : summary
+        NSPasteboard.general.clearContents()
+        feedback = NSPasteboard.general.setString(text, forType: .string)
+            ? (full ? "已复制完整报告" : "已复制摘要") : "复制失败"
+    }
+
+    private func fullReport() -> String {
         let header = "KongPrism \(AppUpdater.version)（\(AppUpdater.build)） · macOS \(ProcessInfo.processInfo.operatingSystemVersionString)"
         let rows = lines.map { ($0.ok == false ? "❌ " : $0.ok == true ? "✅ " : "• ") + $0.text }
-        NSPasteboard.general.clearContents()
-        copied = NSPasteboard.general.setString(([header] + rows).joined(separator: "\n"), forType: .string)
+        return ([header] + rows).joined(separator: "\n")
     }
 }
 
 private struct DiagnosticView: View {
     @ObservedObject var report: DiagnosticReport
+    @ObservedObject var controller: AppController
     @State private var issuesOnly = false
     private var issues: [Diagnostics.Line] { report.lines.filter { $0.ok == false } }
 
@@ -104,11 +163,17 @@ private struct DiagnosticView: View {
                     Spacer()
                     Button("取消") { report.cancel() }
                 } else {
-                    Text(report.lines.isEmpty ? "检查已取消" : "需要关注 \(issues.count) 项 · 共 \(report.lines.count) 项").font(.headline)
+                    Text(report.stale ? "检查结果已过期" : report.lines.isEmpty ? "检查已取消" : "需要关注 \(issues.count) 项 · 共 \(report.lines.count) 项").font(.headline)
                     Spacer()
                     Toggle("仅看异常", isOn: $issuesOnly).disabled(issues.isEmpty)
                     Button("重新检查") { issuesOnly = false; report.start() }
                 }
+            }
+            if report.stale {
+                Label("网络、代理或节点已变化，请重新检查后再复制。", systemImage: "arrow.clockwise.circle")
+                    .foregroundStyle(.orange)
+            } else if let advice = report.advice {
+                Label(advice, systemImage: "lightbulb").foregroundStyle(.secondary)
             }
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
@@ -125,14 +190,19 @@ private struct DiagnosticView: View {
                 }
             }.background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
             HStack {
-                Text("复制的完整报告可能包含节点名及出口地址。").font(.caption).foregroundStyle(.secondary)
+                Text(report.feedback.isEmpty ? "摘要仅含分类和计数" : report.feedback).font(.caption).foregroundStyle(.secondary)
                 Spacer()
                 Button("导出脱敏订阅样本…") { Diagnostics.exportSample(controller: report.controller) }
                     .disabled(report.phase != nil)
-                Button(report.copied ? "已复制" : "复制完整报告") { report.copy() }
-                    .disabled(report.lines.isEmpty)
+                Button("复制完整报告") { report.copy(full: true) }
+                    .help("包含节点名、出口地址和日志等详细信息，请谨慎分享")
+                    .disabled(report.lines.isEmpty || report.stale)
+                Button("复制摘要") { report.copy(full: false) }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(report.lines.isEmpty || report.stale)
             }
         }
-        .padding(20).frame(minWidth: 620, minHeight: 390)
+        .padding(20).frame(minWidth: 650, minHeight: 420)
+        .onChange(of: DiagnosticContext(controller)) { _ in report.checkContext() }
     }
 }
