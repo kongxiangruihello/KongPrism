@@ -441,6 +441,20 @@ wait_for 20 written_back
 python3 -c "import json,sys; d=json.load(open(sys.argv[1])); assert d['device'] != '另一台 Mac' and d['favoriteNodes'] == ['CI-SS'] and len(d['customRuleSets']) == 2; print('✅ 本机写回 iCloud：', d['device'])" "$CLOUD/KongPrism/sync.json"
 
 step "菜单内容"
+step "延迟送达的旧时间戳订阅仍应合并，旧规则不得覆盖新规则"
+python3 - "$CLOUD/KongPrism/sync.json" "$SUBPORT" <<'PY'
+import json, sys
+path, port = sys.argv[1:]
+old = "2020-01-01T00:00:00Z"
+entry = {"id":"0D8A784C-86B4-4E2F-8136-C45F387FE998","name":"CI 延迟同步","url":f"http://127.0.0.1:{port}/sub.yaml?delayed=1"}
+json.dump({"version":1,"updatedAt":old,"device":"延迟设备","profiles":[entry,entry],
+           "directDomains":["stale.test"],"proxyDomains":[],"rulesChangedAt":old},open(path,"w"))
+PY
+link sync
+delayed_profile() { python3 -c "import json,sys; p=[x for x in json.load(open(sys.argv[1])) if x['name']=='CI 延迟同步']; sys.exit(0 if len(p)==1 and p[0]['nodeCount']==5 else 1)" "$SUPPORT/profiles.json"; }
+wait_for 30 delayed_profile
+python3 -c "import json,sys; assert json.load(open(sys.argv[1]))['directDomains']==['example.cn']" "$SUPPORT/settings.json"
+echo "✅ 延迟订阅只合并一次，5 个节点已下载，较新规则保持不变"
 sleep 3   # the iCloud sync above reloads the core
 wait_for 20 api /version
 rm -f "$SUPPORT/menu.txt"

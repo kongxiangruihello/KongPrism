@@ -94,8 +94,12 @@ struct ClashAPI {
     func testGroup(_ group: String, url: String, timeoutMs: Int = 5000) async throws -> [String: Int] {
         let target = Self.escape(url)
         let data = try await request("/group/\(Self.escape(group))/delay?url=\(target)&timeout=\(timeoutMs)", timeout: Double(timeoutMs) / 1000 + 5)
+        guard let values = JSONValue.parse(data)?.objectValue else { throw CoreManager.CoreError("测速结果格式错误") }
         var result: [String: Int] = [:]
-        for (name, value) in JSONValue.parse(data)?.objectValue ?? [:] { if let delay = value.intValue { result[name] = delay } }
+        for (name, value) in values {
+            guard let delay = value.intValue, delay >= 0 else { throw CoreManager.CoreError("节点延迟无效") }
+            result[name] = delay
+        }
         return result
     }
 

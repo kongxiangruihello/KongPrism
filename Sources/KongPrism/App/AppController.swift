@@ -57,6 +57,24 @@ final class AppController: ObservableObject {
     private var modeBeforeNetworkRule: String?
     private var stoppedByNetworkRule = false
     private var switchedToBackup = false
+    private var checkingFailover = false
+    private var selectionRevision = UUID()
+    private var subscriptions = SubscriptionState<ProxyNode>()
+    private var cancellations: [UUID: () -> Void] = [:]
+    private var displayedRequest: UUID?
+
+    private func nodesForProfile(_ id: UUID) -> [ProxyNode] {
+        subscriptions.nodes(id, file: Store.nodesURL(id)) { Store.loadNodes(id) }
+    }
+
+    private func invalidateRequest(_ id: UUID) {
+        if let displayedRequest, subscriptions.accepts(id, displayedRequest) {
+            subscriptionTask = .idle
+            self.displayedRequest = nil
+        }
+        subscriptions.invalidate(id)
+        cancellations.removeValue(forKey: id)?()
+    }
 
     /// 0.4
     @Published private(set) var stats = TrafficStats.load()
@@ -131,7 +149,7 @@ final class AppController: ObservableObject {
         // 0.6: providers without the usage header — read expiry / remaining traffic from the stored information entries.
         var filled = false
         for index in profiles.indices where profiles[index].usage == nil {
-            if let usage = SubscriptionUsage.fromInformational(Store.loadNodes(profiles[index].id).map(\.name)) {
+            if let usage = SubscriptionUsage.fromInformational(nodesForProfile(profiles[index].id).map(\.name)) {
                 profiles[index].usage = usage
                 filled = true
             }
@@ -347,6 +365,7 @@ final class AppController: ObservableObject {
             configNodeCount = prepared.built.nodeTags.count
             nodeProtocols = prepared.built.nodeProtocols
             backupTags = prepared.built.backupTags
+            selectionRevision = UUID()
             switchedToBackup = false
             if prepared.built.nodeTags.isEmpty {
                 await stopSession(nodes.isEmpty ? "读不到订阅的节点文件，请更新订阅" : "配置没有可用节点，请查看诊断报告")
@@ -479,7 +498,11 @@ final class AppController: ObservableObject {
     }
 
     func select(_ name: String, in group: String) {
-        if group == Groups.select { settings.userChoseDirect = (name == Groups.direct) }
+        if group == Groups.select {
+            selectionRevision = UUID()
+            switchedToBackup = false
+            settings.userChoseDirect = (name == Groups.direct)
+        }
         nodeFailures[name] = 0
         nodeNotice = nil
         exitFetchedAt = nil
@@ -524,10 +547,11 @@ final class AppController: ObservableObject {
     func backupNodes() -> [ProxyNode] {
         guard !settings.mergeAllProfiles, let id = settings.backupProfileID, id != selectedProfile?.id,
               profiles.contains(where: { $0.id == id }) else { return [] }
-        return Store.loadNodes(id)
+        return nodesForProfile(id)
     }
 
     func setBackupProfile(_ id: UUID?) {
+        selectionRevision = UUID()
         settings.backupProfileID = id
         reloadIfRunning()
     }
@@ -536,25 +560,53 @@ final class AppController: ObservableObject {
     /// when the primary recovers, back to 自动选择. Checked on menu open, wake, network changes
     /// and the 15-minute system-scheduled check.
     func checkFailover() async {
-        guard status.isRunning, !backupTags.isEmpty else { return }
-        await refreshSnapshot()
-        let now = snapshot.groups[Groups.select]?.now
-        guard now == Groups.auto || (now == Groups.backup && switchedToBackup) else { return }
-        let primary = (try? await api.testGroup(Groups.auto, url: settings.testURL, timeoutMs: 5000)) ?? [:]
-        let primaryAlive = primary.values.contains { $0 > 0 }
-        if now == Groups.auto, !primaryAlive {
-            AppLog.write("主用订阅全部不通，切到备用订阅")
-            try? await api.select(Groups.backup, in: Groups.select)
-            switchedToBackup = true
-            nodeNotice = "主用订阅的节点全部不通，已切到备用订阅"
-        } else if now == Groups.backup, primaryAlive {
-            AppLog.write("主用订阅已恢复，切回自动选择")
-            try? await api.select(Groups.auto, in: Groups.select)
-            switchedToBackup = false
-            nodeNotice = "主用订阅已恢复，已切回自动选择"
+        guard status.isRunning, !checkingFailover, !backupTags.isEmpty,
+              !settings.mergeAllProfiles, let backupID = settings.backupProfileID,
+              backupID != selectedProfile?.id else { return }
+        checkingFailover = true
+        defer { checkingFailover = false }
+        let revision = selectionRevision
+        let client = api
+        let url = settings.testURL
+        func valid() -> Bool {
+            !Task.isCancelled && status.isRunning && selectionRevision == revision &&
+            settings.backupProfileID == backupID && !settings.mergeAllProfiles
         }
-        exitFetchedAt = nil
-        await refreshSnapshot()
+        func health(_ group: String) async -> GroupHealth {
+            GroupHealth(try? await client.testGroup(group, url: url, timeoutMs: 5000))
+        }
+        do {
+            let initial = try await client.snapshot()
+            guard valid(), let now = initial.groups[Groups.select]?.now,
+                  now == Groups.auto || (now == Groups.backup && switchedToBackup) else { return }
+            let first = await health(Groups.auto)
+            guard valid() else { return }
+            let target: String
+            if now == Groups.auto {
+                guard first == .unreachable else { return }
+                try await Task.sleep(nanoseconds: 1_000_000_000)
+                guard valid() else { return }
+                let confirmation = await health(Groups.auto)
+                guard valid(), confirmation == .unreachable else { return }
+                let backup = await health(Groups.backup)
+                guard valid(), GroupHealth.shouldSwitch(first: first, confirmation: confirmation, backup: backup) else { return }
+                target = Groups.backup
+            } else {
+                guard first == .reachable else { return }
+                target = Groups.auto
+            }
+            let current = try await client.snapshot()
+            guard valid(), current.groups[Groups.select]?.now == now else { return }
+            try await client.select(target, in: Groups.select)
+            let confirmed = try await client.snapshot()
+            guard valid(), confirmed.groups[Groups.select]?.now == target else { return }
+            snapshot = confirmed
+            switchedToBackup = target == Groups.backup
+            nodeNotice = switchedToBackup ? "主用订阅连续两次测速失败，已切到备用订阅" : "主用订阅已恢复，已切回自动选择"
+            exitFetchedAt = nil
+        } catch {
+            if valid() { AppLog.write("未能确认订阅切换结果：\(error.localizedDescription)") }
+        }
     }
 
     // MARK: Network rules
@@ -754,6 +806,7 @@ final class AppController: ObservableObject {
     // MARK: iCloud
 
     private var pushTask: Task<Void, Never>?
+    private var pendingDeletions = Set<UUID>()
 
     /// Writes subscriptions and rules to iCloud Drive (debounced).
     func pushToICloud() {
@@ -761,11 +814,12 @@ final class AppController: ObservableObject {
         pushTask?.cancel()
         pushTask = Task {
             try? await Task.sleep(nanoseconds: 2_000_000_000)
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, settings.iCloudSync else { return }
+            if let incoming = ICloudSync.read(), !mergeCloud(incoming) { return }
             let entries = profiles.map { profile in
                 ICloudSync.Payload.Entry(id: profile.id, name: profile.name, url: profile.url, userAgent: profile.userAgent,
                                          workingUserAgent: profile.workingUserAgent,
-                                         nodes: profile.isRemote ? nil : Store.loadNodes(profile.id))
+                                         nodes: profile.isRemote ? nil : nodesForProfile(profile.id))
             }
             var payload = ICloudSync.Payload(updatedAt: Date(), device: ICloudSync.deviceName, profiles: entries,
                                              directDomains: settings.directDomains, proxyDomains: settings.proxyDomains,
@@ -777,7 +831,8 @@ final class AppController: ObservableObject {
             }
             do {
                 try ICloudSync.write(payload)
-                settings.lastSyncRead = Date()
+                pendingDeletions.removeAll()
+                settings.lastSyncRead = payload.updatedAt
             } catch {
                 AppLog.write("写入 iCloud 云盘失败：\(error.localizedDescription)")
             }
@@ -787,23 +842,47 @@ final class AppController: ObservableObject {
     /// Adds subscriptions found in iCloud Drive and takes newer custom rules. Never deletes.
     func pullFromICloud() {
         guard settings.iCloudSync, let payload = ICloudSync.read() else { return }
-        if let last = settings.lastSyncRead, payload.updatedAt <= last { return }
-        settings.lastSyncRead = Date()
+        _ = mergeCloud(payload)
+    }
+
+    // Delayed deliveries and two writes in the same second can both carry new IDs.
+    // Match subscriptions by identity, using timestamps only for rule conflicts.
+    private func mergeCloud(_ payload: ICloudSync.Payload) -> Bool {
+        guard payload.version == 1 else { return false }
+        var staged = profiles
         var added: [UUID] = []
         for entry in payload.profiles {
-            let known = profiles.contains { $0.id == entry.id || (entry.url != nil && $0.url == entry.url) }
-            guard !known else { continue }
+            guard !pendingDeletions.contains(entry.id),
+                  !staged.contains(where: { $0.id == entry.id || (entry.url != nil && $0.url == entry.url) }) else { continue }
             var profile = Profile(id: entry.id, name: entry.name)
             profile.url = entry.url
             profile.userAgent = entry.userAgent
             profile.workingUserAgent = entry.workingUserAgent
             if let nodes = entry.nodes {
                 Store.saveNodes(nodes, for: profile.id)
+                guard Store.loadNodes(profile.id) == nodes else {
+                    subscriptionTask = .failed("云端订阅节点保存失败，下次同步将重试")
+                    return false
+                }
                 profile.nodeCount = nodes.count
                 profile.updatedAt = Date()
             }
-            profiles.append(profile)
+            staged.append(profile)
             added.append(profile.id)
+        }
+        if !added.isEmpty {
+            let disk = Secrets.forDisk(staged)
+            Store.save(disk, to: Paths.profiles)
+            guard let saved = Store.load([Profile].self, from: Paths.profiles),
+                  saved.map(\.id) == staged.map(\.id) else {
+                subscriptionTask = .failed("云端订阅列表保存失败，下次同步将重试")
+                return false
+            }
+            profiles = staged
+            if settings.mergeAllProfiles { reloadIfRunning() }
+            AppLog.write("从 iCloud 云盘（\(payload.device)）同步了 \(added.count) 个订阅")
+            subscriptionTask = .done("从 iCloud 云盘同步了 \(added.count) 个订阅")
+            Task { for id in added { try? await updateProfile(id, automatic: true) } }
         }
         if let remoteRules = payload.rulesChangedAt, remoteRules > (settings.rulesChangedAt ?? .distantPast) {
             settings.directDomains = payload.directDomains
@@ -813,8 +892,9 @@ final class AppController: ObservableObject {
             var needsDownload = false
             if let remoteSets = payload.customRuleSets {
                 // Same ids keep their downloaded files; new ones are downloaded; missing ones go.
-                let local = Dictionary(uniqueKeysWithValues: settings.customRuleSets.map { ($0.id, $0) })
-                let merged: [CustomRuleSetSetting] = remoteSets.map { entry in
+                var seen = Set<UUID>()
+                let local = Dictionary(settings.customRuleSets.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+                let merged: [CustomRuleSetSetting] = remoteSets.filter { seen.insert($0.id).inserted }.map { entry in
                     var item = local[entry.id] ?? CustomRuleSetSetting(name: entry.name, url: entry.url, target: entry.target)
                     item.id = entry.id
                     if item.url != entry.url { item.fileExtension = nil; item.ruleCount = nil }
@@ -837,11 +917,8 @@ final class AppController: ObservableObject {
                 reloadIfRunning()
             }
         }
-        guard !added.isEmpty else { return }
-        Store.save(Secrets.forDisk(profiles), to: Paths.profiles)
-        AppLog.write("从 iCloud 云盘（\(payload.device)）同步了 \(added.count) 个订阅")
-        subscriptionTask = .done("从 iCloud 云盘同步了 \(added.count) 个订阅")
-        Task { for id in added { try? await updateProfile(id) } }
+        if settings.lastSyncRead != payload.updatedAt { settings.lastSyncRead = payload.updatedAt }
+        return true
     }
 
     // MARK: Enhanced mode
@@ -888,9 +965,9 @@ final class AppController: ObservableObject {
     /// Nodes of the selected profile, or of all profiles when merging is on.
     func activeNodes() -> [ProxyNode] {
         if settings.mergeAllProfiles, profiles.count > 1 {
-            return NodeMerging.merge(profiles.map { (name: $0.name, nodes: Store.loadNodes($0.id)) })
+            return NodeMerging.merge(profiles.map { (name: $0.name, nodes: nodesForProfile($0.id)) })
         }
-        return selectedProfile.map { Store.loadNodes($0.id) } ?? []
+        return selectedProfile.map { nodesForProfile($0.id) } ?? []
     }
 
     var knownSubscriptionURLs: Set<String> { Set(profiles.compactMap(\.url)) }
@@ -903,15 +980,18 @@ final class AppController: ObservableObject {
     }
 
     func setMergeAllProfiles(_ merge: Bool) {
+        selectionRevision = UUID()
         settings.mergeAllProfiles = merge
         reloadIfRunning()
     }
 
     func selectProfile(_ id: UUID, connect connectNow: Bool = false) {
+        guard profiles.contains(where: { $0.id == id }) else { return }
+        selectionRevision = UUID()
         let changed = settings.selectedProfileID != id || selectedProfile?.id != id || settings.mergeAllProfiles
         settings.selectedProfileID = id
         settings.mergeAllProfiles = false
-        if status.isRunning {
+        if status.isRunning || status == .starting {
             if changed { reloadIfRunning() }
         } else if connectNow {
             connect()
@@ -929,7 +1009,10 @@ final class AppController: ObservableObject {
             saveProfiles()
             do {
                 try await updateProfile(profile.id, nameIfDefault: name.isEmpty)
+            } catch is CancellationError {
+                throw CancellationError()
             } catch {
+                invalidateRequest(profile.id)
                 // A subscription that cannot be downloaded is not kept.
                 profiles.removeAll { $0.id == profile.id }
                 saveProfiles()
@@ -946,7 +1029,9 @@ final class AppController: ObservableObject {
             profiles.append(profile)
             saveProfiles()
         }
+        guard profiles.contains(where: { $0.id == profile.id }) else { throw CancellationError() }
         if profiles.count == 1 || settings.selectedProfileID == nil { selectProfile(profile.id) }
+        else if settings.mergeAllProfiles { reloadIfRunning() }
         return profile.id
     }
 
@@ -956,38 +1041,74 @@ final class AppController: ObservableObject {
         guard let index = profiles.firstIndex(where: { $0.id == id }), !name.isEmpty else { return }
         profiles[index].name = name
         saveProfiles()
+        if settings.mergeAllProfiles { reloadIfRunning() }
     }
 
     func setProfileURL(_ id: UUID, url: String, userAgent: String) {
         guard let index = profiles.firstIndex(where: { $0.id == id }) else { return }
-        profiles[index].url = url.isEmpty ? nil : url
+        let newURL = url.isEmpty ? nil : url
+        guard profiles[index].url != newURL || profiles[index].userAgent != (userAgent.isEmpty ? nil : userAgent) else { return }
+        invalidateRequest(id)
+        profiles[index].workingUserAgent = nil
+        profiles[index].pausedUntil = nil
+        profiles[index].lastError = nil
+        profiles[index].lastErrorAt = nil
+        if profiles[index].url != newURL {
+            profiles[index].usage = nil
+            profiles[index].updatedAt = nil
+            Secrets.delete(Secrets.subscriptionAccount(id))
+        }
+        profiles[index].url = newURL
         profiles[index].userAgent = userAgent.isEmpty ? nil : userAgent
         saveProfiles()
     }
 
     func deleteProfile(_ id: UUID) {
+        guard profiles.contains(where: { $0.id == id }) else { return }
         let wasSelected = selectedProfile?.id == id
+        let active = SubscriptionState<ProxyNode>.affectsConnection(id, selected: selectedProfile?.id,
+            backup: settings.backupProfileID, merged: settings.mergeAllProfiles)
+        invalidateRequest(id)
+        selectionRevision = UUID()
+        if settings.backupProfileID == id { settings.backupProfileID = nil }
+        if settings.iCloudSync { pendingDeletions.insert(id) }
         profiles.removeAll { $0.id == id }
         Secrets.delete(Secrets.subscriptionAccount(id))
         try? FileManager.default.removeItem(at: Store.nodesURL(id))
         saveProfiles()
-        if wasSelected {
-            settings.selectedProfileID = profiles.first?.id
-            if profiles.isEmpty { disconnect() } else { reloadIfRunning() }
-        }
+        if wasSelected { settings.selectedProfileID = profiles.first?.id }
+        if settings.backupProfileID == selectedProfile?.id { settings.backupProfileID = nil }
+        if profiles.isEmpty { disconnect() }
+        else if active { reloadIfRunning(immediately: true) }
     }
 
     func updateProfile(_ id: UUID, nameIfDefault: Bool = false, automatic: Bool = false, isRetry: Bool = false) async throws {
         guard let profile = profiles.first(where: { $0.id == id }), let url = profile.url else { return }
         if automatic, let until = profile.pausedUntil, until > Date() { return }
+        cancellations.removeValue(forKey: id)?()
+        let ticket = subscriptions.begin(id)
+        displayedRequest = ticket
         subscriptionTask = .working("正在更新 \(profile.name)…", nil)
+        let routes = directFirst
+        let download = Task {
+            try await SubscriptionFetcher.fetch(url: url, userAgent: profile.userAgent, remembered: profile.workingUserAgent,
+                                                routes: routes, automatic: automatic)
+        }
+        cancellations[id] = { download.cancel() }
+        func current() -> Bool {
+            subscriptions.accepts(id, ticket) && profiles.contains { $0.id == id && $0.url == url && $0.userAgent == profile.userAgent }
+        }
         do {
-            let fetched = try await SubscriptionFetcher.fetch(url: url, userAgent: profile.userAgent, remembered: profile.workingUserAgent,
-                                                              routes: directFirst, automatic: automatic)
+            let fetched = try await withTaskCancellationHandler(operation: { try await download.value }, onCancel: { download.cancel() })
+            guard current(), !Task.isCancelled else { throw CancellationError() }
+            cancellations[id] = nil
             // Providers without the subscription-userinfo header often put it in an information entry.
             let usage = fetched.usage ?? SubscriptionUsage.fromInformational(fetched.result.nodes.map(\.name))
-            let changed = Store.loadNodes(id) != fetched.result.nodes
-            Store.saveNodes(fetched.result.nodes, for: id)
+            let changed = nodesForProfile(id) != fetched.result.nodes
+            if changed {
+                Store.saveNodes(fetched.result.nodes, for: id)
+                guard Store.loadNodes(id) == fetched.result.nodes else { throw CoreManager.CoreError("订阅节点保存失败，请检查磁盘空间") }
+            }
             if let index = profiles.firstIndex(where: { $0.id == id }) {
                 profiles[index].nodeCount = fetched.result.nodes.count
                 profiles[index].format = fetched.result.format.rawValue
@@ -1006,10 +1127,16 @@ final class AppController: ObservableObject {
             }
             var message = "\(profile.name)：\(fetched.result.nodes.count) 个节点"
             if fetched.result.skipped > 0 { message += "，跳过 \(fetched.result.skipped) 个不支持的" }
-            subscriptionTask = .done(message)
+            if displayedRequest == ticket { subscriptionTask = .done(message) }
             // Restart the core only when the nodes really changed.
             if changed, settings.mergeAllProfiles || selectedProfile?.id == id || settings.backupProfileID == id { reloadIfRunning() }
         } catch {
+            guard current() else { throw CancellationError() }
+            cancellations[id] = nil
+            if Task.isCancelled || error is CancellationError {
+                if displayedRequest == ticket { subscriptionTask = .idle }
+                throw CancellationError()
+            }
             let kind = Self.failureKind(error)
             if let index = profiles.firstIndex(where: { $0.id == id }) {
                 profiles[index].lastError = error.localizedDescription
@@ -1029,16 +1156,19 @@ final class AppController: ObservableObject {
                 let custom = UserDefaults.standard.double(forKey: "subscriptionRetrySeconds")
                 let wait = custom > 0 ? custom : FailureKind.retryDelay
                 AppLog.write("订阅“\(profile.name)”暂时连不上，\(wait >= 60 ? "\(Int(wait / 60)) 分钟" : "\(Int(wait)) 秒")后重试")
-                Task { [weak self] in
-                    try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
-                    try? await self?.updateProfile(id, automatic: true, isRetry: true)
+                let retry = Task { [weak self] in
+                    do { try await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000)) } catch { return }
+                    guard let self, !Task.isCancelled, self.subscriptions.accepts(id, ticket) else { return }
+                    self.cancellations[id] = nil
+                    try? await self.updateProfile(id, automatic: true, isRetry: true)
                 }
+                cancellations[id] = { retry.cancel() }
             }
             var message = "\(profile.name) 更新失败：\(error.localizedDescription)"
             if error is URLError, !status.isRunning {
                 message += "。订阅域名可能在国内直连不通：可先开着其他代理软件（如 KongBabel）再点“立即更新”，KongPrism 会借用系统代理下载"
             }
-            subscriptionTask = .failed(message)
+            if displayedRequest == ticket { subscriptionTask = .failed(message) }
             throw error
         }
     }
@@ -1063,6 +1193,7 @@ final class AppController: ObservableObject {
         }
         profiles.append(profile)
         saveProfiles()
+        if settings.mergeAllProfiles { reloadIfRunning() }
     }
 
     /// The subscription downloaded fine somewhere else (问题报告): an old error no longer applies.
